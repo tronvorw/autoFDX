@@ -8,8 +8,8 @@
 比例落在区间外时，使用更接近的那一套。
 同一比例下分辨率变化时，归一化坐标不变，模板按窗口宽度相对 2560 缩放。
 
-女/男进度条没有单独的 16:10 重标，运行时跟适配当后的敏感条左右对齐，
-纵向间距沿用作者 16:9 标定。
+女/男进度条与适配后的敏感条左右对齐；新标定使用各比例下保存的纵向中心，
+旧档案没有独立中心时沿用作者 16:9 标定给出的间距。
 """
 
 import json
@@ -30,11 +30,14 @@ PROFILE_KEYS = (
     "template_regions",
     "custom_templates",
     "like_points",
+    "like_pool_fitted_width",
     "experiment_points",
     "experiment_reset_points",
     "body_part_points",
     "scroll_region",
+    "scroll_region_outline",
     "bar_regions",
+    "bar_calibrated_centers",
     "pull_new_experiment_scroll_action",
 )
 
@@ -76,13 +79,54 @@ def ensure_layout_profiles():
                     shutil.copy2(png, target)
 
 
-def save_layout_profile_from_config(config, width, height):
+def save_layout_profile_from_config(config, width, height, *, item_key):
     """用户在当前窗口完成标定后，写入更接近的那一套布局档案。"""
     ensure_layout_profiles()
     aspect = float(width) / float(max(1, height))
     name = "16x10" if abs(aspect - ASPECT_16_10) <= abs(aspect - ASPECT_16_9) else "16x9"
+    profile_path = LAYOUT_DIR / f"{name}.json"
     payload = _profile_payload(config, width, height)
-    (LAYOUT_DIR / f"{name}.json").write_text(
+    untouched = set()
+    if profile_path.exists():
+        # 全局配置可能来自上一次使用的窗口比例，保留本布局独立标定的项。
+        untouched = {
+            "start", "finish", "scroll_area", "sensitive_progress_bar", "bar_female", "bar_male", "like_pool",
+        } - {item_key}
+        existing = _read_json(profile_path)
+        for field in ("calibration_done", "calibration_rects", "template_regions", "custom_templates"):
+            old_entries = existing.get(field) or {}
+            entries = payload.setdefault(field, {})
+            for key in untouched:
+                if key in old_entries:
+                    entries[key] = old_entries[key]
+                else:
+                    entries.pop(key, None)
+        if "scroll_area" in untouched:
+            for field in ("scroll_region", "scroll_region_outline"):
+                if field in existing:
+                    payload[field] = existing[field]
+                else:
+                    payload.pop(field, None)
+        if "like_pool" in untouched:
+            if "like_pool_fitted_width" in existing:
+                payload["like_pool_fitted_width"] = existing["like_pool_fitted_width"]
+            else:
+                payload.pop("like_pool_fitted_width", None)
+        if "bar_calibrated_centers" in payload or "bar_calibrated_centers" in existing:
+            centers = payload.setdefault("bar_calibrated_centers", {})
+            previous_centers = existing.get("bar_calibrated_centers") or {}
+            for key in {"bar_female", "bar_male"} - {item_key}:
+                if key in previous_centers:
+                    centers[key] = previous_centers[key]
+                else:
+                    centers.pop(key, None)
+        if "bar_regions" in existing:
+            regions = payload.setdefault("bar_regions", {})
+            for key, slot in (("bar_female", "bar1"), ("bar_male", "bar2")):
+                if key in untouched and slot in existing["bar_regions"]:
+                    regions[slot] = existing["bar_regions"][slot]
+
+    profile_path.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
@@ -90,7 +134,8 @@ def save_layout_profile_from_config(config, width, height):
     dest_tpl.mkdir(parents=True, exist_ok=True)
     live_tpl = PROJECT_ROOT / "assets" / "templates"
     for png in live_tpl.glob("custom_*.png"):
-        shutil.copy2(png, dest_tpl / png.name)
+        if png.stem.removeprefix("custom_") not in untouched:
+            shutil.copy2(png, dest_tpl / png.name)
     return name
 
 
@@ -178,6 +223,21 @@ class LayoutAdapter:
         sens = self.rect("sensitive_progress_bar", width, height)
         author_sens = self._pick_rect(self.profile_16_9, "sensitive_progress_bar")
         author_bar = self._pick_rect(self.profile_16_9, key)
+        def custom_center(profile):
+            value = (profile.get("bar_calibrated_centers") or {}).get(key)
+            return value if isinstance(value, (int, float)) and 0 <= value <= 1 else None
+
+        c9, c10 = (custom_center(p) for p in (self.profile_16_9, self.profile_16_10))
+        if sens is not None and (c9 is not None or c10 is not None):
+            delta = 0.0
+            if author_sens is not None and author_bar is not None:
+                delta = (author_bar[1] + author_bar[3] - author_sens[1] - author_sens[3]) / 2
+            fallback_y = (sens[1] + sens[3]) / 2 + delta
+            center = _lerp(c9 if c9 is not None else fallback_y, c10 if c10 is not None else fallback_y,
+                           self.blend_weight(width, height))
+            bar_h = sens[3] - sens[1]
+            top = max(0.0, min(1.0 - bar_h, center - bar_h / 2))
+            return [sens[0], top, sens[2], top + bar_h]
         if sens is None or author_sens is None or author_bar is None:
             return self._pick_rect(self.profile_16_10, key) or author_bar
         return [
@@ -219,6 +279,35 @@ class LayoutAdapter:
             return [float(v) for v in r10]
         if _valid_rect(r9):
             return [float(v) for v in r9]
+        return None
+
+    def like_pool_fitted_width(self, width=None, height=None):
+        """精修环宽随布局保存；只对有精修结果的布局固定使用几何圆心。"""
+        first, second = self.profile_16_9, self.profile_16_10
+        if self.blend_weight(width, height) >= 0.5:
+            first, second = second, first
+        for profile in (first, second):
+            if self._pick_rect(profile, "like_pool") is not None:
+                rw = profile.get("like_pool_fitted_width")
+                return float(rw) if isinstance(rw, (int, float)) and 0.05 <= rw <= 0.45 else None
+        return None
+
+    def scroll_region_outline(self, width=None, height=None, *, fallback=None):
+        """轮廓顶点相对于调速区域外接框；优先取最接近的、有调速框的布局。"""
+        first, second = self.profile_16_9, self.profile_16_10
+        if self.blend_weight(width, height) >= 0.5:
+            first, second = second, first
+        outline = fallback
+        for profile in (first, second):
+            if _valid_rect(profile.get("scroll_region")):
+                # 若该布局只保存了矩形，不借用另一个布局的六边形。
+                outline = profile.get("scroll_region_outline")
+                break
+        if isinstance(outline, list) and len(outline) == 6 and all(
+            _valid_point(point) and all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in point)
+            for point in outline
+        ):
+            return outline
         return None
 
     def pull_scroll_action(self, width=None, height=None):

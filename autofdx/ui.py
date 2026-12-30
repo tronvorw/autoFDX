@@ -9,17 +9,22 @@ from tkinter import scrolledtext
 from tkinter import ttk
 from pathlib import Path
 from time import monotonic, sleep
+from typing import NamedTuple
 
 import cv2
 import numpy as np
 
+from .calibration_edges import (
+    ButtonOutline, find_bar_bounds, find_button_outline, find_grid_bounds,
+    find_charge_ring, find_group_bounds,
+)
 from .capture import shared_capture
 from .layout_adapt import LayoutAdapter, PROFILE_WIDTH, save_layout_profile_from_config
 from .config import APP_VERSION
 from .config import CALIBRATION_ITEMS
-from .config import EXPERIMENT_RESET_TEMPLATE
+from .config import EXPERIMENT_RESET_TEMPLATE, PLAYER_LIST_TEMPLATES
+from .player_list_vision import PLAYER_LIST_MARKER_KEYS, find_player_list_bounds, marker_template
 from .config import PROJECT_ROOT
-from .config import SCENE_MARKER_KEYS
 from .config import UPDATE_CHECK_GITHUB_REPO
 from . import log_codes as C
 from .reference_layout import REFERENCE_PULL_DISTANCE_DOWN
@@ -37,8 +42,51 @@ from .ui_theme import (
 from .update_check import fetch_latest_update_candidate
 from .update_check import github_tree_url_for_tag
 from .update_check import is_remote_newer
-from .vision_service import like_pool_annulus_radii, sample_hsv_profile
+from .vision_service import (
+    like_pool_annulus_radii, load_template_pixels, resize_masked_template,
+    resolve_custom_template_path, resolve_template_path, sample_hsv_profile,
+)
 from .win_window import focus_console, identify_console_app, set_overlay_z_order, show_in_taskbar
+
+_HEXAGON_TEMPLATE_ITEMS = frozenset({"start", "finish", "cum2", "cum_single"})
+_HEXAGON_CALIBRATION_ITEMS = _HEXAGON_TEMPLATE_ITEMS | {"scroll_area"}
+_TEMPLATE_CALIBRATION_ITEMS = _HEXAGON_TEMPLATE_ITEMS | {
+    EXPERIMENT_RESET_TEMPLATE,
+    "experiment_selected_flag", "recover_stamina_button", "stamina_insufficient_icon",
+    "stamina_supplement_button", "special_action_button",
+    "game_pause_menu", "game_settings", "sensitive_progress_bar", "body_part_switch",
+} | frozenset(PLAYER_LIST_TEMPLATES)
+_REFINABLE_ITEMS = frozenset(key for key, _ in CALIBRATION_ITEMS)
+_BAR_ITEMS = frozenset({"sensitive_progress_bar", "bar_female", "bar_male"})
+_REFINE_HINT = "框住单个目标并留少量余量；可从空白处拖出新框，或按住 Shift 重框"
+_POINT_REFINE_HINT = "先点在目标附近；精修仅吸附到附近唯一可辨的控件中心"
+
+
+def _calibration_template_paths(layout, config, window_service):
+    done = config.get("calibration_done", {})
+    keys = [key for key in _TEMPLATE_CALIBRATION_ITEMS if done.get(key)]
+    if not keys:
+        return {}
+    try:
+        _, _, width, height = window_service.get_visible_game_region()
+    except RuntimeError:
+        width = height = None
+    paths = {}
+    for key in keys:
+        path = resolve_custom_template_path(layout, config, key, width, height, use_layout=width is not None)
+        if path is not None:
+            paths[key] = path
+    return paths
+
+
+class _RefinedSelection(NamedTuple):
+    original: tuple[int, int, int, int]
+    bounds: tuple[int, int, int, int]
+    crop: np.ndarray | None
+    vertices: np.ndarray | None  # 相对于裁剪后的图像。
+    mask: np.ndarray | None
+    original_ring_width: float | None = None
+
 
 def _draw_like_pool_annulus_on_canvas(canvas, x1, y1, x2, y2, rw, outer_color="#00ff88", inner_color="#c084fc"):
     """
@@ -80,15 +128,15 @@ class CalibrationOverlay:
         self.scroll_distance_var = None
         # 「赞池」专用：环宽比例滑块（与 like_pool_ring_width_ratio 同步）。
         self.ring_width_var = None
+        self._initial_refined_ring_rect = None
         self.drag_mode = None
         self.last_xy = (0, 0)
         self.game_left = self.game_top = self.game_width = self.game_height = 0
         self.edge_threshold = 12
+        self._refinement: _RefinedSelection | None = None
+        self._refine_button = self._refine_tip = None
         # 女/男进度条：与「敏感进度条」同宽同高、横坐标对齐，仅允许整体上下平移；见 open_for_item / clamp。
         self._bar_lock = None
-        # 开始/再来一次：复用对方已标定框，锁定后只需回车截图。
-        self._shared_button_lock = False
-        self._shared_button_source = None
         # 用户1/2/3、点赞用户1/2/3：同列横坐标一致，后标的点只允许上下移动。
         self._like_x_lock = None
         self._like_x_source_label = None
@@ -101,6 +149,219 @@ class CalibrationOverlay:
 
     def is_open(self):
         return self.win is not None and self.win.winfo_exists()
+
+    def _can_refine_edges(self):
+        return self.item_key in _REFINABLE_ITEMS
+
+    def _can_reselect_rect(self):
+        return self._can_refine_edges() and not self._is_point_mode_item() and self._bar_lock is None
+
+    def _refine_hint(self):
+        if self._is_pull_new_experiment_scroll_item():
+            return f"{_POINT_REFINE_HINT}。填写向下滚动距离，可按 F11 重播"
+        if self._is_like_item() and self._like_x_lock is not None:
+            return f"{_POINT_REFINE_HINT}。横坐标与{self._like_x_source_label}对齐，仅调整纵向"
+        if self._is_point_mode_item():
+            return _POINT_REFINE_HINT
+        if self._is_experiment_switch_item():
+            return "粗框覆盖 12 张完整卡片；精修会核对 3 行 × 4 列的中心"
+        if self._is_body_part_item():
+            return "粗框覆盖 7 个完整部位控件；精修会核对一整行的中心"
+        if self._is_like_pool_item():
+            return "粗框覆盖红心和完整外圈；精修定位实际充能环带，环宽仍可手调"
+        if self._bar_lock is not None:
+            return "将框上下移到进度槽附近；精修只调纵向，宽高和横坐标保持锁定"
+        if self.item_key in _BAR_ITEMS:
+            return "粗框覆盖完整进度槽和左右端点；精修找上下两条长边"
+        if self.item_key in ("game_pause_menu", "game_settings"):
+            return "粗框覆盖需要识别的整组图标或文字；精修只收紧组外的留白"
+        return _REFINE_HINT
+
+    def _set_refine_tip(self, text):
+        if self._refine_tip is not None:
+            self._refine_tip.configure(text=text)
+
+    def _clear_refinement(self):
+        self._refinement = None
+        if self._refine_button is not None:
+            self._refine_button.configure(text="边缘精修")
+        self._set_refine_tip(self._refine_hint())
+
+    def _show_refinement(self, refinement, hint):
+        self._refinement = refinement
+        if self._refine_button is not None:
+            self._refine_button.configure(text="撤销精修")
+        self._set_refine_tip(hint)
+        self.redraw()
+
+    def _ring_width(self):
+        try:
+            value = self.ring_width_var.get() if self.ring_width_var is not None else self.config.get(
+                "like_pool_ring_width_ratio", 0.14
+            )
+            return max(0.05, min(0.45, float(value)))
+        except (TypeError, ValueError):
+            return 0.14
+
+    def _capture_game_frame(self):
+        """抓取不含标定遮罩的画面；无论截图是否成功，都恢复编辑窗口。"""
+        win = self.win
+        win.withdraw()
+        try:
+            win.update_idletasks()
+            sleep(0.05)
+            frame = shared_capture().grab_bgr(
+                self.game_left, self.game_top, self.game_width, self.game_height
+            )
+            if frame.shape != (self.game_height, self.game_width, 3):
+                raise ValueError(f"标定截图尺寸不符: {frame.shape}")
+            return frame
+        except Exception:
+            logging.getLogger(__name__).exception("标定截图失败: %s", self.item_key)
+            return None
+        finally:
+            win.deiconify()
+            win.focus_force()
+
+    def refine_edges(self):
+        if not self._can_refine_edges() or not self.is_open():
+            return
+        if self._refinement is not None:
+            self.rect = list(self._refinement.original)
+            if self._refinement.original_ring_width is not None and self.ring_width_var is not None:
+                self.ring_width_var.set(self._refinement.original_ring_width)
+            if self._is_point_mode_item():
+                x1, y1, x2, y2 = self.rect
+                self.point = [(x1 + x2) // 2, (y1 + y2) // 2]
+            self._clear_refinement()
+            self.redraw()
+            return
+
+        self.clamp()
+        frame = self._capture_game_frame()
+        if frame is None:
+            self._set_refine_tip("截图失败，标定未改；请确认游戏可见后重试")
+            return
+        if self._is_point_mode_item():
+            self._refine_point(frame)
+            return
+
+        x1, y1, x2, y2 = self.rect
+        original = tuple(self.rect)
+        if self._is_like_pool_item():
+            # 已精修的框只包住充能带；再次精修时借用少量外侧像素找装饰亮边。
+            pad = max(3, round(min(x2 - x1, y2 - y1) * 0.095))
+            left, top = max(0, x1 - pad), max(0, y1 - pad)
+            right, bottom = min(self.game_width, x2 + pad), min(self.game_height, y2 + pad)
+            ring = find_charge_ring(frame[top:bottom, left:right])
+            if ring is None:
+                self._set_refine_tip("未找到红心和完整充能环，原圈未改；请框住整个赞池")
+                return
+            refined = tuple(a + b for a, b in zip((left, top, left, top), ring.bounds))
+            previous_width = self._ring_width()
+            if self.ring_width_var is not None:
+                self.ring_width_var.set(round(ring.width_ratio, 2))
+            self.rect = list(refined)
+            self._show_refinement(
+                _RefinedSelection(original, refined, None, None, None, previous_width),
+                "绿圈和紫圈之间为充能采样区；环宽可微调，确认后按 Enter 保存",
+            )
+            return
+        if self.item_key in _BAR_ITEMS:
+            # 即使已有框紧贴槽位，也要看到槽外的一圈像素，才能量出真实边界。
+            x_pad = max(4, min(18, round((x2 - x1) * 0.035)))
+            y_pad = max(4, y2 - y1) if self._bar_lock is not None else max(3, min(6, (y2 - y1) // 3))
+            x1, x2 = max(0, x1 - x_pad), min(self.game_width, x2 + x_pad)
+            y1, y2 = max(0, y1 - y_pad), min(self.game_height, y2 + y_pad)
+        roi = frame[y1:y2, x1:x2]
+        hexagonal = self.item_key in _HEXAGON_CALIBRATION_ITEMS
+        outline = self._refine_region(roi, preferred_y=(original[1] + original[3]) / 2 - y1)
+        if outline is None:
+            tips = {
+                "player_list_tab": "未找到竖排文字；请框住左侧浅色标签上的「玩家列表」四字",
+                "player_list_open": "未找到亮色下箭头；请只框箭头，并在四周留少量空隙",
+                "player_list_closed": "未找到绿色心形；请只框「研究员」右侧的绿心",
+            }
+            fallback = (
+                "未找到完整的单个六边形，原框未改；请在轮廓外留少量余量"
+                if hexagonal else "未找到可靠的边缘，原框未改；可调整框选后重试"
+            )
+            self._set_refine_tip(tips.get(self.item_key, fallback))
+            return
+        lx, ty, rx, by = outline.bounds
+        refined = (x1 + lx, y1 + ty, x1 + rx, y1 + by)
+        if self._bar_lock is not None:
+            h = self._bar_lock["h"]
+            top = max(0, min(self.game_height - h, round((refined[1] + refined[3] - h) / 2)))
+            refined = (original[0], top, original[2], top + h)
+        if refined == original and outline.vertices is None:
+            self._set_refine_tip("当前标定已贴合检测结果")
+            return
+        l, t, r, b = refined
+        crop = frame[t:b, l:r]
+        vertices = mask = None
+        template_crop = None
+        if outline.vertices is not None:
+            vertices = outline.vertices - np.array((lx, ty), dtype=np.int32)
+        if self.item_key in _TEMPLATE_CALIBRATION_ITEMS:
+            if vertices is not None:
+                mask = np.zeros(crop.shape[:2], dtype=np.uint8)
+                cv2.fillConvexPoly(mask, vertices, 255)
+            # 敏感条的空槽也是有效区域；没有纹理时，运行时靠轨道边缘判定可见性。
+            # 列表状态靠颜色前景；其余模板有掩膜时只检查实际参与匹配的像素。
+            if self.item_key != "sensitive_progress_bar" and self.item_key not in PLAYER_LIST_MARKER_KEYS:
+                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                if cv2.meanStdDev(gray, mask=mask)[1][0, 0] < 3.0:
+                    self._set_refine_tip("精修区域的灰度对比不足，原框未改")
+                    return
+            template_crop = crop.copy()
+        elif self.item_key in _BAR_ITEMS:
+            template_crop = crop.copy()  # 女/男条保存时还需从同一帧采样颜色。
+        self.rect = list(refined)
+        self._show_refinement(
+            _RefinedSelection(original, refined, template_crop, vertices, mask),
+            "绿框为识别结果，虚线为原框；确认后按 Enter 保存",
+        )
+
+    def _refine_region(self, roi, *, preferred_y):
+        if self.item_key in _BAR_ITEMS:
+            bounds = find_bar_bounds(
+                roi, preferred_y=preferred_y, expected_height=self._bar_lock["h"] if self._bar_lock else None,
+            )
+        elif self._is_experiment_switch_item():
+            bounds = find_grid_bounds(roi, 3, 4)
+        elif self._is_body_part_item():
+            bounds = find_grid_bounds(roi, 1, 7)
+        elif self.item_key in ("game_pause_menu", "game_settings"):
+            bounds = find_group_bounds(roi)
+        elif self.item_key in PLAYER_LIST_TEMPLATES:
+            bounds = find_player_list_bounds(roi, self.item_key)
+        else:
+            return find_button_outline(roi, hexagonal=self.item_key in _HEXAGON_CALIBRATION_ITEMS)
+        return ButtonOutline(bounds, None) if bounds is not None else None
+
+    def _refine_point(self, frame):
+        px, py = self.point
+        radius = max(18, min(56, round(self.game_width * 0.02)))
+        x1, x2 = max(0, px - radius), min(self.game_width, px + radius + 1)
+        y1, y2 = max(0, py - radius), min(self.game_height, py + radius + 1)
+        outline = find_button_outline(frame[y1:y2, x1:x2])
+        if outline is not None:
+            left, top, right, bottom = outline.bounds
+            left, top, right, bottom = left + x1, top + y1, right + x1, bottom + y1
+            if left <= px < right and top <= py < bottom:
+                original = tuple(self.rect)
+                self.point = [(left + right) // 2, (top + bottom) // 2]
+                self.clamp()
+                if tuple(self.rect) == original:
+                    self._set_refine_tip("当前点已在检测位置")
+                    return
+                self._show_refinement(
+                    _RefinedSelection(original, tuple(self.rect), None, None, None),
+                    "绿点为精修位置，虚线为原点；确认后按 Enter 保存",
+                )
+                return
+        self._set_refine_tip("附近没有唯一可辨的完整控件，原点未改")
 
     def _is_like_item(self):
         # like_pool 为圆环区域（外接矩形标定），不走点赞圆点模式。
@@ -198,45 +459,6 @@ class CalibrationOverlay:
                 continue
             y = float(rect[1])
             rects[key] = [x, y, x, y]
-
-    def _paired_start_finish_key(self):
-        if self.item_key == "start":
-            return "finish"
-        if self.item_key == "finish":
-            return "start"
-        return None
-
-    def _shared_start_finish_rect_norm(self):
-        """开始/再来一次：若对方已标定，返回对方矩形供复用。"""
-        other = self._paired_start_finish_key()
-        if other is None:
-            return None
-        done = self.config.get("calibration_done", {})
-        if not done.get(other):
-            return None
-        rect = self.config.get("calibration_rects", {}).get(other)
-        if not (isinstance(rect, (list, tuple)) and len(rect) == 4):
-            return None
-        try:
-            vals = [float(v) for v in rect]
-        except Exception:
-            return None
-        if vals[2] <= vals[0] or vals[3] <= vals[1]:
-            return None
-        self._shared_button_source = other
-        return vals
-
-    def _sync_start_finish_shared_rect(self, norm):
-        """保存开始或再来一次时，把同一矩形同步给已标定的对方。"""
-        other = self._paired_start_finish_key()
-        if other is None:
-            return
-        done = self.config.get("calibration_done", {})
-        if not done.get(other):
-            return
-        shared = [float(v) for v in norm]
-        self.config.setdefault("calibration_rects", {})[other] = shared
-        self.config.setdefault("template_regions", {})[other] = list(shared)
 
     def _is_experiment_switch_item(self):
         return self.item_key == "experiment_switch"
@@ -351,10 +573,12 @@ class CalibrationOverlay:
         self.item_label = item_label
         self.scroll_distance_var = None
         self.ring_width_var = None
+        self._initial_refined_ring_rect = None
+        self.drag_mode = None
+        self._refinement = None
+        self._refine_button = self._refine_tip = None
         # 女/男条锁定状态在下方按敏感进度条结果设置；未进入锁定时必须为 None。
         self._bar_lock = None
-        self._shared_button_lock = False
-        self._shared_button_source = None
         self._like_x_lock = None
         self._like_x_source_label = None
         self._placed_from_reference = False
@@ -430,7 +654,9 @@ class CalibrationOverlay:
         elif item_key in ("bar_female", "bar_male"):
             # 与「敏感进度条」完全同宽、同高、左右对齐；仅保留纵向位置由用户调整（整体上下平移）。
             # 游戏布局自上而下：敏感(蓝) → 女(红) → 男(红)。首次打开时默认纵向错开，减少框到蓝条或与另一条重叠。
-            sr = self.config["calibration_rects"].get("sensitive_progress_bar")
+            sr = self.layout.rect("sensitive_progress_bar", width, height)
+            if sr is None:
+                sr = self.config["calibration_rects"].get("sensitive_progress_bar")
             done_sens = bool(self.config.get("calibration_done", {}).get("sensitive_progress_bar", False))
             if isinstance(sr, (list, tuple)) and len(sr) == 4 and done_sens:
                 sx1 = int(sr[0] * width)
@@ -474,18 +700,6 @@ class CalibrationOverlay:
                     # 宽高已跟敏感条对齐，不再宣称这是参考布局原框。
                     self._placed_from_reference = False
 
-        shared_norm = self._shared_start_finish_rect_norm()
-        if shared_norm is not None:
-            # 开始与再来一次同位置同大小：后标的一项直接复用已有框，只需回车截图。
-            self.rect = [
-                int(shared_norm[0] * width),
-                int(shared_norm[1] * height),
-                int(shared_norm[2] * width),
-                int(shared_norm[3] * height),
-            ]
-            self._shared_button_lock = True
-            self._placed_from_reference = False
-
         self._apply_like_column_x_lock(width)
 
         self.win = tk.Toplevel(self.root)
@@ -517,6 +731,9 @@ class CalibrationOverlay:
         toolbar.pack(fill="x")
         button(toolbar, "保存  ·  Enter", self.save, "Primary.TButton").pack(side="left", padx=(0, 4))
         button(toolbar, "取消  ·  Esc", self.cancel).pack(side="left")
+        if self._can_refine_edges():
+            self._refine_button = button(toolbar, "边缘精修", self.refine_edges, width=9)
+            self._refine_button.pack(side="left", padx=(4, 0))
         label(toolbar, item_label, bold=True).pack(side="left", padx=(8, 0))
         if self._is_pull_new_experiment_scroll_item():
             label(toolbar, "向下滚动距离：", size=9).pack(side="left", padx=(8, 4))
@@ -526,11 +743,10 @@ class CalibrationOverlay:
             entry.focus_set()
         if self.item_key == "like_pool":
             # 环宽与运行时 vision 统计共用同一比例字段；滑块实时刷新内孔预览。
-            try:
-                rw0 = float(self.config.get("like_pool_ring_width_ratio", 0.14))
-            except Exception:
-                rw0 = 0.14
-            rw0 = max(0.05, min(0.45, rw0))
+            fitted = self.layout.like_pool_fitted_width(width, height)
+            rw0 = fitted if isinstance(fitted, (int, float)) else self._ring_width()
+            if isinstance(fitted, (int, float)):
+                self._initial_refined_ring_rect = tuple(self.rect)
             self.ring_width_var = tk.DoubleVar(value=rw0)
             label(toolbar, "环宽比例：", size=9).pack(side="left", padx=(8, 4))
             tk.Scale(
@@ -546,33 +762,14 @@ class CalibrationOverlay:
                 fg=FG_MAIN,
                 highlightthickness=0,
             ).pack(side="left", padx=(0, 8))
-        if self._is_like_item():
-            if self._like_x_lock is not None:
-                tip_text = f"横坐标已与{self._like_x_source_label}对齐，只需上下点选"
-            else:
-                tip_text = "左键点击/拖动圆点"
-        elif self._is_use_gel_confirm_item():
-            tip_text = "左键点击/拖动圆点，定位凝胶确认按钮"
-        elif self._is_pull_new_experiment_scroll_item():
-            tip_text = "左键定位执行点，填写向下滚动距离，按F11重播调试，回车保存"
-        elif self._is_experiment_switch_item():
-            tip_text = "左键拖动/缩放矩形，自动生成12点网格"
-        elif self._is_body_part_item():
-            tip_text = "左键拖动/缩放矩形，自动生成单行7个中心点"
-        elif self._is_like_pool_item():
-            tip_text = "拖动外接矩形；滑块调环宽（绿=外圆，紫虚线=内圆，圆环为采样区）"
-        elif self._bar_lock is not None:
-            # 女/男条：禁止改宽高与水平位置，避免与敏感条采样区域不一致。
-            tip_text = "左键拖动整框上下平移（宽/高/横坐标与敏感进度条一致）"
-        elif self._shared_button_lock:
-            source_label = "开始按钮" if self._shared_button_source == "start" else "再来一次按钮"
-            tip_text = f"已复用{source_label}坐标，确认画面后按回车截图"
-        else:
-            tip_text = "左键拖动/缩放"
+        tip_text = self._refine_hint()
         if self._placed_from_reference:
             tip_text = f"{tip_text}。{layout_adapt_note(width, height)}"
-        label(panel, tip_text, size=9, fg=FG_MUTED, justify="left",
-              wraplength=max(1, width - 36)).pack(anchor="w", pady=(3, 0))
+        tip = label(panel, tip_text, size=9, fg=FG_MUTED, justify="left",
+                    wraplength=max(1, width - 36))
+        tip.pack(anchor="w", pady=(3, 0))
+        if self._can_refine_edges():
+            self._refine_tip = tip
         # 避免标定操作面板遮挡目标框（特别是左上角小目标，如“实验选定标志”）。
         # 若默认左上角面板与标定框重叠，则自动挪到窗口底部。
         panel.update_idletasks()
@@ -595,6 +792,8 @@ class CalibrationOverlay:
         self.canvas.pack(fill="both", expand=True)
         self.redraw()
         self.canvas.bind("<ButtonPress-1>", self.on_left_down)
+        if self._can_reselect_rect():
+            self.canvas.bind("<Shift-ButtonPress-1>", lambda event: self.on_left_down(event, reselect=True))
         self.canvas.bind("<B1-Motion>", self.on_left_move)
         self.canvas.bind("<ButtonRelease-1>", self.on_left_up)
         self.canvas.bind("<Motion>", self.on_motion)
@@ -679,6 +878,16 @@ class CalibrationOverlay:
 
     def redraw(self):
         self.canvas.delete("all")
+        if self._refinement is not None:
+            original = self._refinement.original
+            if self._is_point_mode_item():
+                x1, y1, x2, y2 = original
+                cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                radius = self.point_radius + 2
+                self.canvas.create_oval(cx - radius, cy - radius, cx + radius, cy + radius,
+                                        outline="#ffd38f", width=2, dash=(5, 4))
+            else:
+                self.canvas.create_rectangle(*original, outline="#ffd38f", width=2, dash=(5, 4))
         if self._is_point_mode_item():
             # 点位模式使用圆点可视化，仅表达“执行坐标”，不再表达区域范围。
             cx, cy = self.point
@@ -732,12 +941,7 @@ class CalibrationOverlay:
 
         if self._is_like_pool_item():
             x1, y1, x2, y2 = self.rect
-            try:
-                rw = float(self.ring_width_var.get()) if self.ring_width_var is not None else float(
-                    self.config.get("like_pool_ring_width_ratio", 0.14)
-                )
-            except Exception:
-                rw = 0.14
+            rw = self._ring_width()
             bbox = _draw_like_pool_annulus_on_canvas(self.canvas, x1, y1, x2, y2, rw)
             if bbox is None:
                 self.canvas.create_rectangle(x1, y1, x2, y2, outline="#00ff88", width=3)
@@ -747,7 +951,12 @@ class CalibrationOverlay:
             return
 
         x1, y1, x2, y2 = self.rect
-        self.canvas.create_rectangle(x1, y1, x2, y2, outline="#00ff88", width=3)
+        vertices = self._refinement.vertices if self._refinement is not None else None
+        if vertices is None:
+            self.canvas.create_rectangle(x1, y1, x2, y2, outline="#00ff88", width=3)
+        else:
+            coords = (vertices + (x1, y1)).ravel().tolist()
+            self.canvas.create_polygon(*coords, fill="", outline="#00ff88", width=3)
         if self.item_key == EXPERIMENT_RESET_TEMPLATE:
             cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
             self.canvas.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, fill="#f59e0b", outline="")
@@ -776,15 +985,6 @@ class CalibrationOverlay:
             self.rect = [x1, y1, x2, y2]
             return
 
-        if self._shared_button_lock:
-            x1, y1, x2, y2 = self.rect
-            x1 = max(0, min(self.game_width - 2, x1))
-            y1 = max(0, min(self.game_height - 2, y1))
-            x2 = max(x1 + 2, min(self.game_width, x2))
-            y2 = max(y1 + 2, min(self.game_height, y2))
-            self.rect = [x1, y1, x2, y2]
-            return
-
         x1, y1, x2, y2 = self.rect
         x1 = max(0, min(self.game_width - 2, x1))
         y1 = max(0, min(self.game_height - 2, y1))
@@ -798,20 +998,19 @@ class CalibrationOverlay:
 
     def get_drag_mode(self, x, y):
         x1, y1, x2, y2 = self.rect
-        if self._shared_button_lock:
-            return None
-
         if self._bar_lock is not None:
             # 仅允许框内拖动整体上下平移，不提供边角缩放（尺寸由敏感条决定）。
             if x1 <= x <= x2 and y1 <= y <= y2:
                 return "move"
             return None
 
-        t = self.edge_threshold
-        near_left = abs(x - x1) <= t
-        near_right = abs(x - x2) <= t
-        near_top = abs(y - y1) <= t
-        near_bottom = abs(y - y2) <= t
+        # 精修后的图标可能只有十几像素，不能让边角命中区吞掉整个框。
+        tx = min(self.edge_threshold, max(1, (x2 - x1) // 4))
+        ty = min(self.edge_threshold, max(1, (y2 - y1) // 4))
+        near_left = abs(x - x1) <= tx
+        near_right = abs(x - x2) <= tx
+        near_top = abs(y - y1) <= ty
+        near_bottom = abs(y - y2) <= ty
         inside = self.in_rect(x, y)
 
         if near_left and near_top:
@@ -834,16 +1033,16 @@ class CalibrationOverlay:
             return "move"
         return None
 
-    def on_left_down(self, event):
+    def on_left_down(self, event, *, reselect=False):
         if self._is_point_mode_item():
             # 圆点模式：按下即更新目标点并进入拖动。
             self.drag_mode = "point"
-            self.point = [event.x, event.y]
-            self.clamp()
-            self.redraw()
+            self._apply_point_edit(event)
             return
 
         mode = self.get_drag_mode(event.x, event.y)
+        if self._can_reselect_rect() and (mode is None or reselect):
+            mode = "select"
         if mode is None:
             return
         self.drag_mode = mode
@@ -854,26 +1053,32 @@ class CalibrationOverlay:
             return
 
         if self._is_point_mode_item() and self.drag_mode == "point":
-            self.point = [event.x, event.y]
-            self.clamp()
-            self.redraw()
+            self._apply_point_edit(event)
             return
 
         dx, dy = event.x - self.last_xy[0], event.y - self.last_xy[1]
         x1, y1, x2, y2 = self.rect
 
+        if self.drag_mode == "select":
+            # 始终使用按下点作锚，允许向任意方向拖动，再裁到游戏窗口内。
+            ax, ay = self.last_xy
+            lx, rx = sorted((ax, max(0, min(self.game_width, event.x))))
+            ty, by = sorted((ay, max(0, min(self.game_height, event.y))))
+            if rx - lx >= 4 and by - ty >= 4:
+                self._apply_rect_edit([lx, ty, rx, by])
+            return
+
         if self._bar_lock is not None and self.drag_mode == "move":
             # 忽略水平位移，避免误触导致框体漂移（左右已锁定）。
             h = int(self._bar_lock["h"])
             y1 += dy
-            self.rect = [int(self._bar_lock["x1"]), y1, int(self._bar_lock["x2"]), y1 + h]
+            rect = [int(self._bar_lock["x1"]), y1, int(self._bar_lock["x2"]), y1 + h]
             self.last_xy = (event.x, event.y)
-            self.clamp()
-            self.redraw()
+            self._apply_rect_edit(rect)
             return
 
         if self.drag_mode == "move":
-            self.rect = [x1 + dx, y1 + dy, x2 + dx, y2 + dy]
+            rect = [x1 + dx, y1 + dy, x2 + dx, y2 + dy]
         else:
             if "w" in self.drag_mode:
                 x1 += dx
@@ -883,23 +1088,41 @@ class CalibrationOverlay:
                 y1 += dy
             if "s" in self.drag_mode:
                 y2 += dy
-            self.rect = [x1, y1, x2, y2]
+            rect = [x1, y1, x2, y2]
 
         self.last_xy = (event.x, event.y)
+        self._apply_rect_edit(rect)
+
+    def _apply_point_edit(self, event):
+        old_point = self.point
+        self.point = [event.x, event.y]
         self.clamp()
+        if self.point != old_point:
+            self._redraw_manual_edit()
+
+    def _apply_rect_edit(self, rect):
+        old_rect = self.rect
+        self.rect = rect
+        self.clamp()
+        if self.rect != old_rect:
+            self._redraw_manual_edit()
+
+    def _redraw_manual_edit(self):
+        if self._refinement is not None or (
+            self._refine_tip is not None and self._refine_tip.cget("text") != self._refine_hint()
+        ):
+            self._clear_refinement()
         self.redraw()
 
-    def on_left_up(self, _event):
+    def on_left_up(self, event):
+        if self.drag_mode == "select":
+            self.on_left_move(event)
         self.drag_mode = None
 
     def on_motion(self, event):
         if self._is_point_mode_item():
             cursor = "sb_v_double_arrow" if self._like_x_lock is not None else "crosshair"
             self.canvas.configure(cursor=cursor)
-            return
-
-        if self._shared_button_lock:
-            self.canvas.configure(cursor="arrow")
             return
 
         if self._bar_lock is not None:
@@ -918,7 +1141,7 @@ class CalibrationOverlay:
             "nw": "top_left_corner",
             "se": "bottom_right_corner",
         }
-        self.canvas.configure(cursor=cursor_map.get(mode, "arrow"))
+        self.canvas.configure(cursor=cursor_map.get(mode, "crosshair" if self._can_reselect_rect() else "arrow"))
 
     def _get_pull_scroll_distance_from_input(self):
         """
@@ -970,6 +1193,59 @@ class CalibrationOverlay:
         self.clamp()
         x1, y1, x2, y2 = self.rect
         norm = [x1 / self.game_width, y1 / self.game_height, x2 / self.game_width, y2 / self.game_height]
+        save_template = self.item_key in _TEMPLATE_CALIBRATION_ITEMS
+        crop = mask = None
+        refinement = self._refinement if self._refinement and tuple(self.rect) == self._refinement.bounds else None
+        if refinement is not None:
+            # 精修确认后直接保存预览对应的帧，避免动画或悬停变化导致模板与边界不符。
+            crop, mask = refinement.crop, refinement.mask
+        elif save_template or self.item_key in ("bar_female", "bar_male"):
+            frame = self._capture_game_frame()
+            if frame is None:
+                msg = f"无法截取「{self.item_label}」，请确认游戏可见后重试"
+                self.state.set_status(msg)
+                self._set_refine_tip(msg)
+                return
+            crop = frame[y1:y2, x1:x2]
+
+        if save_template:
+            # 匹配器按窗口宽度相对 PROFILE_WIDTH 缩放模板，因此新模板统一存基准尺寸。
+            if self.game_width != PROFILE_WIDTH:
+                scale = PROFILE_WIDTH / self.game_width
+                h, w = crop.shape[:2]
+                size = max(1, round(w * scale)), max(1, round(h * scale))
+                if mask is None:
+                    crop = cv2.resize(crop, size)
+                else:
+                    crop, mask = resize_masked_template(crop, mask, size)
+            if self.item_key in PLAYER_LIST_MARKER_KEYS and marker_template(crop, self.item_key) is None:
+                icon = "亮色下箭头" if self.item_key == "player_list_open" else "绿色心形"
+                msg = f"模板中未找到{icon}，请在对应列表状态重新框选"
+                self.state.set_status(msg)
+                self._set_refine_tip(msg)
+                return
+            if mask is not None:
+                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                if cv2.meanStdDev(gray, mask=mask)[1][0, 0] < 1:
+                    self._set_refine_tip("模板缩放后对比不足，请扩大游戏窗口后重试")
+                    return
+                crop = np.dstack((crop, mask))
+                crop[mask == 0] = 0
+            rel_path = str(Path("assets") / "templates" / f"custom_{self.item_key}.png")
+            try:
+                saved = cv2.imwrite(str(PROJECT_ROOT / rel_path), crop)
+            except (cv2.error, OSError):
+                saved = False
+            if not saved:
+                msg = f"无法保存「{self.item_label}」模板，请重试"
+                self.state.set_status(msg)
+                self._set_refine_tip(msg)
+                return
+            self.config["custom_templates"][self.item_key] = rel_path
+            self.config["template_regions"][self.item_key] = norm
+            if self.item_key == EXPERIMENT_RESET_TEMPLATE:
+                self.config["experiment_reset_points"] = [[(norm[0] + norm[2]) / 2, (norm[1] + norm[3]) / 2]]
+
         if self._is_point_mode_item():
             # 点赞项只保留单点：为了复用既有数据结构，写为零面积矩形 [x,y,x,y]。
             # 后续计算中心点时仍可得到准确点击坐标。
@@ -977,115 +1253,38 @@ class CalibrationOverlay:
             nx = px / self.game_width
             ny = py / self.game_height
             norm = [nx, ny, nx, ny]
-        if self.item_key != EXPERIMENT_RESET_TEMPLATE:
-            self.config["calibration_rects"][self.item_key] = norm
-        self._sync_start_finish_shared_rect(norm)
+        self.config["calibration_rects"][self.item_key] = norm
         if self._is_like_item():
             self._sync_like_column_x(norm[0])
 
         # 赞池：同步保存环宽比例（无模板截图）。
         if self.item_key == "like_pool":
-            try:
-                rw_save = float(self.ring_width_var.get()) if self.ring_width_var is not None else float(
-                    self.config.get("like_pool_ring_width_ratio", 0.14)
-                )
-            except Exception:
-                rw_save = 0.14
-            self.config["like_pool_ring_width_ratio"] = max(0.05, min(0.45, rw_save))
+            rw_save = self._ring_width()
+            self.config["like_pool_ring_width_ratio"] = rw_save
+            if refinement is not None or tuple(self.rect) == self._initial_refined_ring_rect:
+                self.config["like_pool_fitted_width"] = rw_save
+            else:
+                self.config.pop("like_pool_fitted_width", None)
 
-        # 只有需要图像的标定项才截图；点赞点位和网格类标定仅保存坐标，不截图。
-        need_screenshot = self.item_key in (
-            "start",
-            "cum2",
-            "cum_single",
-            "finish",
-            EXPERIMENT_RESET_TEMPLATE,
-            "game_pause_menu",
-            "game_settings",
-            "experiment_selected_flag",
-            "recover_stamina_button",
-            "stamina_insufficient_icon",
-            "stamina_supplement_button",
-            "sensitive_progress_bar",
-            "special_action_button",
-            "bar_female",
-            "bar_male",
-            # 身体部位：保存条带模板供预览和场景辅助判断。
-            "body_part_switch",
-        )
-        screenshot = None
-        if need_screenshot:
-            # 截图前先临时隐藏标定层，避免把绘制矩形、提示文字、按钮一起截进去。
-            # 该步骤可确保模板图像纯净且与实际游戏画面一致。
-            self.win.withdraw()
-            self.win.update_idletasks()
-            self.win.update()
-            sleep(0.05)
-            screenshot = shared_capture().grab_bgr(
-                self.game_left, self.game_top, self.game_width, self.game_height
-            )
-
-        # 模板按钮：保存模板图 + 限定匹配区域
-        if self.item_key in (
-            "start",
-            "cum2",
-            "cum_single",
-            "finish",
-            EXPERIMENT_RESET_TEMPLATE,
-            "game_pause_menu",
-            "game_settings",
-            "experiment_selected_flag",
-            "recover_stamina_button",
-            "stamina_insufficient_icon",
-            "stamina_supplement_button",
-            "sensitive_progress_bar",
-            "special_action_button",
-            "body_part_switch",
-        ):
-            crop = screenshot[y1:y2, x1:x2]
-            if self.item_key == EXPERIMENT_RESET_TEMPLATE and not crop.size:
-                self.win.deiconify()
-                self.state.set_status("重置按钮标定框为空，请重新框选")
-                return
-            if crop.size > 0:
-                # 场景锚点按统一参考宽度保存，运行时由 LayoutAdapter 缩回游戏尺寸。
-                if self.item_key in SCENE_MARKER_KEYS and self.game_width != PROFILE_WIDTH:
-                    scale = PROFILE_WIDTH / self.game_width
-                    h, w = crop.shape[:2]
-                    crop = cv2.resize(crop, (max(1, round(w * scale)), max(1, round(h * scale))))
-                file_name = f"custom_{self.item_key}.png"
-                rel_path = str(Path("assets") / "templates" / file_name)
-                try:
-                    saved = cv2.imwrite(str(PROJECT_ROOT / rel_path), crop)
-                except (cv2.error, OSError):
-                    saved = False
-                if not saved:
-                    self.win.deiconify()
-                    self.state.set_status(f"无法保存「{self.item_label}」模板，请重新标定")
-                    return
-                self.config["custom_templates"][self.item_key] = rel_path
-                self.config["template_regions"][self.item_key] = norm
-                if self.item_key == EXPERIMENT_RESET_TEMPLATE:
-                    self.config["calibration_rects"][self.item_key] = norm
-                    nx1, ny1, nx2, ny2 = norm
-                    self.config["experiment_reset_points"] = [[(nx1 + nx2) / 2, (ny1 + ny2) / 2]]
         # 女进度条：bar_regions 供 detect_bars 裁切；bar_profiles 仍写入备查（运行时女/男填充率已改用固定红色掩膜）。
-        elif self.item_key == "bar_female":
+        if self.item_key == "bar_female":
             self.config["bar_regions"]["bar1"] = norm
-            c1 = screenshot[y1:y2, x1:x2]
-            if c1.size > 0:
-                self.config["bar_profiles"]["bar1"] = sample_hsv_profile(c1)
+            self.config["bar_profiles"]["bar1"] = sample_hsv_profile(crop)
             # 清理历史版本遗留的“bar_female 模板匹配”配置，避免与进度条纠偏混用。
             self.config["custom_templates"].pop("bar_female", None)
             self.config["template_regions"].pop("bar_female", None)
         # 男进度条：独立保存区域与颜色采样
         elif self.item_key == "bar_male":
             self.config["bar_regions"]["bar2"] = norm
-            c2 = screenshot[y1:y2, x1:x2]
-            if c2.size > 0:
-                self.config["bar_profiles"]["bar2"] = sample_hsv_profile(c2)
+            self.config["bar_profiles"]["bar2"] = sample_hsv_profile(crop)
         elif self.item_key == "scroll_area":
             self.config["scroll_region"] = norm
+            if refinement is not None and refinement.vertices is not None:
+                self.config["scroll_region_outline"] = (
+                    (refinement.vertices + 0.5) / (x2 - x1, y2 - y1)
+                ).tolist()
+            else:
+                self.config.pop("scroll_region_outline", None)
         elif self._is_like_item():
             # like_pool 已在上文单独保存环宽，此处仅聚合 like1~like6 为 like_points。
             points = []
@@ -1133,11 +1332,12 @@ class CalibrationOverlay:
                 self.config["current_body_part"] = 1
 
         if self.item_key in ("bar_female", "bar_male"):
+            self.config.setdefault("bar_calibrated_centers", {})[self.item_key] = (norm[1] + norm[3]) / 2
             self._print_bar_stack_layout_hints_after_save(self.item_key, norm)
 
         self.config["calibration_done"][self.item_key] = True
         self.config_store.save()
-        save_layout_profile_from_config(self.config, self.game_width, self.game_height)
+        save_layout_profile_from_config(self.config, self.game_width, self.game_height, item_key=self.item_key)
         self.layout.reload()
         # 标定完成后不自动恢复，等待用户点“继续运行”再进入自动流程。
         self.state.calibration_updated = True
@@ -1145,6 +1345,8 @@ class CalibrationOverlay:
         self.state.set_status(f"已应用标定: {self.item_label}（等待继续运行）")
         self.win.destroy()
         self.win = None
+        self._refinement = None
+        self._refine_button = self._refine_tip = None
         self.state.calibration_active = False
         if self._is_pull_new_experiment_scroll_item() and self.replay_scroll is not None:
             self.replay_scroll()
@@ -1157,6 +1359,8 @@ class CalibrationOverlay:
         if self.is_open():
             self.win.destroy()
         self.win = None
+        self._refinement = None
+        self._refine_button = self._refine_tip = None
         self.state.calibration_active = False
 
 
@@ -1171,6 +1375,7 @@ class AllCalibrationOverlay:
         self.layout = layout if layout is not None else LayoutAdapter(window_service)
         self.win = None
         self.canvas = None
+        self._mask_outlines = {}
 
     @property
     def config(self):
@@ -1200,6 +1405,32 @@ class AllCalibrationOverlay:
             self.win.destroy()
         self.win = None
         self.canvas = None
+        self._mask_outlines.clear()
+
+    def _draw_mask_outline(self, key, rect, width, height, color):
+        path = resolve_template_path(self.layout, self.config, key, width, height)
+        if path not in self._mask_outlines:
+            outline = None
+            pixels = load_template_pixels(path) if Path(path).is_file() else None
+            if pixels is not None and pixels[1] is not None:
+                mask = pixels[1]
+                contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if contours:
+                    contour = max(contours, key=cv2.contourArea)
+                    points = cv2.approxPolyDP(contour, 0.006 * cv2.arcLength(contour, True), True)
+                    if len(points) >= 3:
+                        outline = (points.reshape(-1, 2) + 0.5) / mask.shape[::-1]
+            self._mask_outlines[path] = outline
+        outline = self._mask_outlines[path]
+        if outline is None:
+            return False
+        self._draw_relative_outline(outline, rect, color)
+        return True
+
+    def _draw_relative_outline(self, outline, rect, color):
+        x1, y1, x2, y2 = rect
+        coords = (np.asarray(outline) * (x2 - x1, y2 - y1) + (x1, y1)).ravel().tolist()
+        self.canvas.create_polygon(*coords, fill="", outline=color, width=3)
 
     def _draw_label_outside(self, target_rect, text, color):
         """
@@ -1251,14 +1482,25 @@ class AllCalibrationOverlay:
             y2 = int(rect[3] * height)
             color = "#22c55e" if bool(done_map.get(key, False)) else "#ef4444"
             if key == "like_pool":
-                rw_dbg = float(self.config.get("like_pool_ring_width_ratio", 0.14))
+                rw_dbg = self.layout.like_pool_fitted_width(width, height)
+                if not isinstance(rw_dbg, (int, float)):
+                    rw_dbg = float(self.config.get("like_pool_ring_width_ratio", 0.14))
                 bbox = _draw_like_pool_annulus_on_canvas(self.canvas, x1, y1, x2, y2, rw_dbg, outer_color=color)
                 if bbox is None:
                     self.canvas.create_rectangle(x1, y1, x2, y2, outline=color, width=3)
                     bbox = [x1, y1, x2, y2]
                 self._draw_label_outside(bbox, label, color)
                 continue
-            self.canvas.create_rectangle(x1, y1, x2, y2, outline=color, width=3)
+            drew_outline = False
+            if key == "scroll_area":
+                outline = self.layout.scroll_region_outline(width, height, fallback=self.config.get("scroll_region_outline"))
+                if outline is not None:
+                    self._draw_relative_outline(outline, (x1, y1, x2, y2), color)
+                    drew_outline = True
+            elif key in _HEXAGON_TEMPLATE_ITEMS:
+                drew_outline = self._draw_mask_outline(key, (x1, y1, x2, y2), width, height, color)
+            if not drew_outline:
+                self.canvas.create_rectangle(x1, y1, x2, y2, outline=color, width=3)
             if key == EXPERIMENT_RESET_TEMPLATE and done_map.get(key):
                 points = self.layout.points("experiment_reset_points", width, height)
                 points = points or self.config.get("experiment_reset_points", [])
@@ -1286,8 +1528,8 @@ class AllCalibrationOverlay:
                     self.canvas.create_text(px + 8, py - 10, anchor="nw", text=str(idx), fill="#38bdf8")
 
 
-def launch_floating_window(config_store, state, window_service, replay_scroll=None, *, layout=None):
-    """Run the floating console on the Tk thread."""
+def launch_floating_window(config_store, state, window_service, replay_scroll=None, *, layout=None) -> bool:
+    """Run the floating console and return whether the user requested a restart."""
     identify_console_app()
     root = tk.Tk()
     root.title("autoFDX 悬浮控制台")
@@ -1336,6 +1578,7 @@ def launch_floating_window(config_store, state, window_service, replay_scroll=No
     last_overlay_raise = float("-inf")
     last_pause_click = float("-inf")
     handled_resume = None
+    restart_requested = False
 
     def persist_window_pos():
         nonlocal save_pos_after_id
@@ -1497,6 +1740,11 @@ def launch_floating_window(config_store, state, window_service, replay_scroll=No
         root.quit()
         root.destroy()
 
+    def on_restart():
+        nonlocal restart_requested
+        restart_requested = True
+        on_exit()
+
     def close_selector_window(reset_phase=False):
         nonlocal selector_win, selector_vars
         if selector_win is not None and selector_win.winfo_exists():
@@ -1514,6 +1762,7 @@ def launch_floating_window(config_store, state, window_service, replay_scroll=No
         view.preview_button.configure(text="标定预览  ·  F12")
 
     def toggle_preview():
+        view.calibration.hide_template_preview()
         if state.calibration_active or state.pending_calibration is not None:
             state.set_status("请先保存或取消当前标定，再打开预览")
             return
@@ -1604,6 +1853,7 @@ def launch_floating_window(config_store, state, window_service, replay_scroll=No
             state.set_status("请先完成「敏感进度条」标定（女/男条将与其同宽同高并可上下平移）")
             log(C.CL001, reason="sensitive_required")
             return
+        view.calibration.hide_template_preview()
         close_preview()
         state.emergency_pause(f"正在打开标定：{CALIBRATION_LABELS[item_key]}", focus=False)
         state.calibration_active = True
@@ -1931,7 +2181,8 @@ def launch_floating_window(config_store, state, window_service, replay_scroll=No
         threading.Thread(target=worker, daemon=True).start()
 
     view = ControlPanel(
-        root, pause=toggle_pause, exit_app=on_exit, toggle_pin=on_toggle_pin, select_page=toggle_page,
+        root, pause=toggle_pause, exit_app=on_exit, restart_app=on_restart,
+        toggle_pin=on_toggle_pin, select_page=toggle_page,
         trigger_item=trigger_item, force_like=on_like_force_next_toggle, force_like_var=like_force_next_var,
         preview=toggle_preview,
     )
@@ -2065,7 +2316,9 @@ def launch_floating_window(config_store, state, window_service, replay_scroll=No
         if auto_refill_stamina_var.get() != cfg_auto_refill:
             auto_refill_stamina_var.set(cfg_auto_refill)
         refresh_feature_option_states()
-        view.calibration.refresh(config_store.data.get("calibration_done", {}))
+        config = config_store.data
+        template_paths = _calibration_template_paths(layout, config, window_service) if view.page == "calibration" else None
+        view.calibration.refresh(config.get("calibration_done", {}), template_paths)
         if all_overlay.is_open():
             try:
                 all_overlay.redraw()
@@ -2079,3 +2332,4 @@ def launch_floating_window(config_store, state, window_service, replay_scroll=No
     refresh()
     root.after(30, service_controls)
     root.mainloop()
+    return restart_requested

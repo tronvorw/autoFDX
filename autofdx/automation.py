@@ -6,7 +6,9 @@ import keyboard
 import pyautogui
 
 from . import log_codes as C
-from .config import CALIBRATION_ITEMS, EXPERIMENT_RESET_TEMPLATE
+from .actions import SpeedModeSetup
+from .bar_balance import BALANCE_SAMPLE_INTERVAL, WHEEL_NOTCH, BarBalance
+from .config import CALIBRATION_ITEMS, EXPERIMENT_RESET_TEMPLATE, PLAYER_LIST_TEMPLATES
 from .run_log import log, log_debug, log_status
 from .scene import BLOCKING_SCENES, Scene, describe_scene
 from .state import InputCancelled
@@ -23,6 +25,8 @@ FEMALE_BAR_STALL_SUSPEND_AFTER_ONE_SEC = 3.5
 SPECIAL_ACTION_REAPPEAR_DELAY_AFTER_ONE_SEC = 0.7
 # 特殊动作监测轮询间隔（秒）：越小响应越快，但截图/匹配更频繁。
 SPECIAL_ACTION_POLL_INTERVAL_SEC = 0.04
+# 独立检查游戏内的自动模式开关；真正发按键前另取新图。
+GAME_AUTO_MODE_POLL_INTERVAL_SEC = 0.25
 # 判红满足后、发送「1」前的短延时（秒）；保留 abort 二次校验，防误触。
 SPECIAL_ACTION_PRESS_DELAY_SEC = 0.06
 # 连续两次触发「1」的最小间隔（秒）；防按键洪泛，不影响首次触发。
@@ -44,9 +48,12 @@ START_CLICK_FAIL_RECOVERY_THRESHOLD = 10
 FINISH_WAIT_TIMEOUT_SEC = 20.0
 FINISH_WAIT_ESC_MAX = 30
 STARTUP_RETURN_ESC_LIMIT = 6
-STARTUP_RETURN_SCENES = frozenset((
-    Scene.FINISHED, Scene.READY, Scene.DEPLOYED, Scene.PREVIEW, Scene.PANEL, Scene.MENU,
+STARTUP_EXISTING_EXPERIMENT_SCENES = frozenset((
+    Scene.PREVIEW, Scene.DEPLOYED, Scene.READY, Scene.RUNNING, Scene.CLIMAX,
 ))
+STARTUP_RETURN_SCENES = frozenset((
+    Scene.FINISHED, Scene.MENU,
+)) | STARTUP_EXISTING_EXPERIMENT_SCENES
 
 
 def _sleep_interruptible(total_sec, state, step_sec=0.05):
@@ -81,14 +88,6 @@ class AutomationEngine:
         self._f12_hotkey_handle = None
         self._pressed_hotkeys = set()
         self._scroll_replay_lock = threading.Lock()
-        # 滚轮副线程控制状态：
-        # 主线程负责识别与点击；副线程仅根据主线程下发的滚轮指令持续滚动。
-        self._scroll_stop_event = threading.Event()
-        self._scroll_lock = threading.Lock()
-        self._scroll_enabled = False
-        self._scroll_amount = 0
-        self._scroll_batch = 0
-        self._scroll_thread = None
         self._phase_input_token = None
         # “实验切换”流程状态：
         # - _experiment_switch_bootstrapped: 当前实验是否已“选定+部署完成”，可直接跑主流程。
@@ -155,6 +154,7 @@ class AutomationEngine:
         self._special_action_phase_token = 0
         self._special_action_expected_token = 0
         self._special_action_diag_last_ts = {}
+        self._game_auto_mode_sample = None
         self._scene_monitor = None
         self._scene_stop = threading.Event()
         # 降低 pyautogui 全局动作间隔，避免滚轮动作被库默认节流。
@@ -174,6 +174,7 @@ class AutomationEngine:
         self._like_pool_poll_last_mono = None
         # 边沿：蓝占比先低于阈值后再涨满才触发下一轮 give，避免长时间满池时每 5 秒重复点赞。
         self._like_pool_armed_single_cum = True
+        self._start_like_drain_pending = False
         # 女条停滞恢复兜底：多次 ESC 失败后按 J/K 时，alternate 模式从这里轮换。
         self._stall_recovery_rescue_next_index = 0
         # 开始按钮点击失败恢复（仅实验切换模式）：
@@ -212,7 +213,7 @@ class AutomationEngine:
                     last_phase = phase
             self._scene_stop.wait(0.7)
 
-    def _settled_scene(self, *, timeout=1.3, expected=None):
+    def _settled_scene(self, *, timeout=1.3, expected=None, checking_deployment=False):
         """控制决策从新画面确认两次，不复用悬浮窗显示的快照。"""
         deadline = monotonic() + timeout
         previous = Scene.UNKNOWN
@@ -220,6 +221,13 @@ class AutomationEngine:
             self.state.check_input()
             scene, matched = self._observe_game_scene()
             self.state.check_input()
+            if (
+                checking_deployment and scene is Scene.DEPLOYED
+                and "experiment_selected_flag" in matched
+                and not ({"start", "recover_stamina_button", "special_action_button"} & matched)
+            ):
+                # 部署验收时，条带证据不能盖过仍在的选定标志。
+                scene = Scene.PREVIEW
             if (
                 scene is not Scene.UNKNOWN and scene is previous
                 and (expected is None or scene in expected)
@@ -268,6 +276,20 @@ class AutomationEngine:
         if scene in BLOCKING_SCENES:
             return self._pause_for_scene(f"当前是{scene.value}，请返回实验界面后继续")
 
+        startup_handoff = (
+            experiment_switch_enabled and not self._experiment_first_stage_done
+            and (not self._experiment_switch_bootstrapped or self._adopted_untracked_round)
+            and not (self._switch_target_pending or self._deployment_pending)
+        )
+        if (
+            startup_handoff and not self._adopted_untracked_round and not self._after_climax
+            and scene in STARTUP_EXISTING_EXPERIMENT_SCENES and "recover_stamina_button" not in matched
+        ):
+            self.state.log("启动：未识别到恢复体力按钮，退出当前实验")
+            self._startup_return_pending = True
+            self._return_home_after_startup_round(scene)
+            return False
+
         if scene is Scene.CLIMAX:
             self._click_visible_climax(matched)
             return False  # 等待下一帧确定点击后的场景；不重放旧动作。
@@ -275,11 +297,6 @@ class AutomationEngine:
             self.state.log("等待播片结束")
             self.state.wait_input(0.35)
             return False
-        startup_handoff = (
-            experiment_switch_enabled and not self._experiment_first_stage_done
-            and (not self._experiment_switch_bootstrapped or self._adopted_untracked_round)
-            and not (self._switch_target_pending or self._deployment_pending)
-        )
         if startup_handoff and scene is Scene.DEPLOYED:
             self.state.log("启动：实验已部署，等待可确认的操作阶段")
             self.state.wait_input(0.35)
@@ -332,7 +349,32 @@ class AutomationEngine:
         self.state.log(f"恢复阶段：{scene.value}")
         return True
 
-    def _special_action_should_abort(self):
+    def _game_auto_mode_on(self, *, force=False):
+        """Only a positive ON read disables the existing special-action flow."""
+        phase = self._special_action_phase_token
+        previous = self._game_auto_mode_sample
+        now = monotonic()
+        last_mode = None
+        if previous is not None and previous[0] == phase:
+            _, last_read, last_mode = previous
+            if not force and now - last_read < GAME_AUTO_MODE_POLL_INTERVAL_SEC:
+                return last_mode == "on"
+
+        try:
+            mode = self.vision_service.observe_game_auto_mode(force=force)
+        except (RuntimeError, ValueError):
+            mode = None
+        if self._special_action_phase_token != phase:
+            return True  # 上一轮的截图不可用于新一轮，也不能放行旧按键。
+        if mode not in ("on", "off"):
+            # 遮挡一帧不撤销已确认的 ON；看到 OFF 或换回合才恢复。
+            mode = last_mode
+        self._game_auto_mode_sample = (phase, now, mode)
+        if mode == "on" and last_mode != "on":
+            self._reset_special_action_rise_gate()
+        return mode == "on"
+
+    def _special_action_should_abort(self, *, phase=None, check_game_auto=False):
         """
         若应放弃本次「按 1」，返回 True（用于延迟等待期间与按键前二次校验）。
         覆盖：已暂停、已请求停止/标定、阶段已结束、高潮按钮已出现（主循环即将退出）。
@@ -341,16 +383,20 @@ class AutomationEngine:
             return True
         if self._special_action_phase_token != self._special_action_expected_token:
             return True
+        if phase is not None and self._special_action_phase_token != phase:
+            return True
         if self.state.manual_pause:
             return True
         if self.state.stop_requested or self.state.pending_calibration is not None:
             return True
         try:
+            if check_game_auto and self._game_auto_mode_on(force=True):
+                return True
             if self.actions.ready_to_cum():
                 return True
         except Exception:
             return True
-        return False
+        return phase is not None and self._special_action_phase_token != phase
 
     def _print_runtime_experiment_stats(self):
         """在控制台输出自程序启动以来的高潮次数与「5回合」完成个数。"""
@@ -426,12 +472,12 @@ class AutomationEngine:
         self.actions.give()
 
     def _like_pool_full_threshold(self):
-        """赞池满判定阈值；分段计数下建议 85%~95%，超出范围自动钳制。"""
+        """赞池满判定阈值；限定在 75%~95%，超出范围自动钳制。"""
         try:
-            th = float(self.config_store.data.get("like_pool_blue_full_threshold", 0.90))
+            th = float(self.config_store.data.get("like_pool_blue_full_threshold", 0.80))
         except Exception:
-            th = 0.90
-        return max(0.85, min(0.95, th))
+            th = 0.80
+        return max(0.75, min(0.95, th))
 
     def _poll_like_pool_single_cum(self):
         """
@@ -482,13 +528,12 @@ class AutomationEngine:
         - 不做进度条纠偏、特殊动作、女条停滞。
         - 首次检测到「开始」出现时执行一次自动补体力（与主流程相同），避免每帧重复触发。
         """
-        self._scroll_enabled = False
-        self._clear_scroll_command()
         self._female_bar_monitor_active = False
         self._special_action_monitor_active = False
 
         # 仅在本轮第一次匹配到「开始」时做补体力 + 等「开始」再出现，避免在轮询里反复执行。
         did_prefill_before_start = False
+        start_prepared = False
         self._like_pool_poll_last_mono = None
         self._like_pool_armed_single_cum = True
 
@@ -525,9 +570,8 @@ class AutomationEngine:
                 sleep(0.1)
                 continue
 
-            # 点赞和补体力都排在高潮检测之后。
-            self._poll_like_pool_single_cum()
             if self.actions.ready_to_finish():
+                self._poll_like_pool_single_cum()
                 clicked = self.actions.finish()
                 if clicked:
                     self._after_climax = False
@@ -544,8 +588,13 @@ class AutomationEngine:
                 did_prefill_before_start = True
 
             if self.actions.ready_to_start():
+                if not start_prepared:
+                    if not self._prepare_before_start():
+                        return
+                    start_prepared = True
                 clicked = self.actions.start()
                 if clicked:
+                    start_prepared = False
                     self._after_climax = False
                     self.state.log("单高潮模式：点击开始")
                     x, y = self.window_service.denormalize_point(self.config_store.data.get("safe_move_point", [0.95, 0.92]))
@@ -556,6 +605,7 @@ class AutomationEngine:
                 sleep(0.2)
                 continue
 
+            self._poll_like_pool_single_cum()
             self.state.log("单高潮模式：等待可匹配按钮")
             sleep(0.2)
 
@@ -716,6 +766,55 @@ class AutomationEngine:
         self.actions._move_to(x, y)
         self.state.wait_input(0.2)
 
+    def _ensure_player_list_before_start(self):
+        done = self.config_store.data.get("calibration_done", {})
+        if not all(done.get(key) for key in PLAYER_LIST_TEMPLATES):
+            return True  # 旧标定仍可照常运行，由用户手动展开。
+        if self.actions.ensure_player_list_open():
+            return True
+        return self._pause_for_scene("未确认玩家列表已展开，请手动展开或检查标定后继续")
+
+    def _prepare_before_start(self):
+        if not self._ensure_player_list_before_start():
+            return False
+        cfg = self.config_store.data
+        points = cfg.get("like_points", [])
+        if (not cfg.get("like_enabled", True) or not cfg.get("calibration_done", {}).get("like_pool")
+                or not isinstance(points, list) or len(points) < 6):
+            self._start_like_drain_pending = False
+            return True
+
+        read_pool = self.vision_service.like_pool_blue_fill_ratio
+        ratio = read_pool(require_visible=True)
+        if ratio is None:
+            return True
+        th = self._like_pool_full_threshold()
+        log(C.LP001, kind="check", ratio=ratio, th=th)
+        if ratio <= 0 or (ratio < th and not self._start_like_drain_pending):
+            self._start_like_drain_pending = False
+            return True
+
+        # 清空途中被暂停时保留标记，继续后接着清完剩下的部分。
+        self._start_like_drain_pending = True
+        log(C.LP001, kind="give", ratio=ratio, th=th)
+        self.state.log("开始前清空赞池")
+        self.actions.give()
+        self._start_like_drain_pending = False
+        self._like_pool_armed_single_cum = False
+        self._like_pool_poll_last_mono = monotonic()
+        self.state.wait_input(0.1)
+        remaining = read_pool(require_visible=True)
+        if remaining is None:
+            self.state.log("开始前点赞结束：未能读取剩余赞池，继续开始")
+        elif remaining > 0:
+            self.state.log(f"开始前赞池未完全清空（剩余 {remaining:.0%}），继续开始")
+        else:
+            self.state.log("赞池已清空")
+        # 点赞后开始按钮可能短暂未匹配，确认它还在再点。
+        if not self.actions.wait_start_button(timeout_sec=3.0):
+            return self._pause_for_scene("开始前点赞后未找到开始按钮，请返回实验界面后继续")
+        return True
+
     def _click_start_until_confirmed(self, experiment_switch_enabled=False, log_prefix=""):
         """
         循环点击开始按钮直至模板消失确认成功。
@@ -726,9 +825,14 @@ class AutomationEngine:
 
         返回 True=成功；False=中断；\"rebootstrap\"=已切换下一实验，上层应 return 以重走 bootstrap。
         """
+        start_prepared = False
         while self.actions.ready_to_start():
             if self._wait_if_paused_or_interrupted():
                 return False
+            if not start_prepared:
+                if not self._prepare_before_start():
+                    return False
+                start_prepared = True
             clicked = self.actions.start()
             if clicked:
                 self._after_climax = False
@@ -760,6 +864,7 @@ class AutomationEngine:
                         return "rebootstrap"
                     self._start_click_consecutive_failures = 0
                     self._awaiting_first_start_after_redeploy = True
+                    start_prepared = False
                     while not self.actions.ready_to_start():
                         if self._wait_if_paused_or_interrupted():
                             return False
@@ -840,15 +945,17 @@ class AutomationEngine:
         return self._handle_failed_deployment()
 
     def _handle_failed_deployment(self):
-        scene, matched = self._settled_scene()
+        scene, matched = self._settled_scene(checking_deployment=True)
         if scene is Scene.READY and "recover_stamina_button" in matched:
             self._complete_experiment_deployment()
             return True
         if scene not in (Scene.READY, Scene.PREVIEW):
-            return self._pause_for_scene("未确认部署结果，保留当前卡号")
+            return self._pause_for_scene(f"未确认部署结果（{scene.value}），保留当前卡号")
         self._deployment_rejected = scene is Scene.READY
         if self._deployment_rejected:
             self.state.set_status("已部署但未通过验收：未识别到恢复体力")
+        else:
+            self.state.set_status("选定标志仍在，未部署成功：切换下一实验")
         log(C.EX004, reason="no_recover" if self._deployment_rejected else "all_fail", idx=self._experiment_card_index)
         self._deployment_pending = False
         self._experiment_card_index += 1
@@ -868,57 +975,6 @@ class AutomationEngine:
         self._round_phase = "start"
         self.state.set_status("实验切换完成")
         log(C.EX003, idx=self._experiment_card_index)
-
-    def _scroll_worker_loop(self):
-        """
-        滚轮副线程：
-        - 不做识别、不做点击，只消费主线程下发的滚轮参数；
-        - 任何时刻主线程都可通过 _scroll_enabled 快速启停。
-        """
-        while (not self.state.stop_requested) and (not self._scroll_stop_event.is_set()):
-            if (not self._scroll_enabled) or self.state.manual_pause:
-                sleep(0.01)
-                continue
-
-            with self._scroll_lock:
-                amount = int(self._scroll_amount)
-                batch = int(self._scroll_batch)
-
-            if amount == 0 or batch <= 0:
-                sleep(0.005)
-                continue
-
-            try:
-                # 不得在快速暂停/恢复后重新消费旧阶段的滚轮参数。
-                with self.state.input_session(token=self._phase_input_token):
-                    for _ in range(batch):
-                        if not self._scroll_enabled or self._scroll_stop_event.is_set():
-                            break
-                        self.actions.scroll(amount)
-            except InputCancelled:
-                continue
-
-    def _start_scroll_worker(self):
-        if self._scroll_thread is None or (not self._scroll_thread.is_alive()):
-            self._scroll_stop_event.clear()
-            self._scroll_thread = threading.Thread(target=self._scroll_worker_loop, daemon=True)
-            self._scroll_thread.start()
-
-    def _stop_scroll_worker(self):
-        self._scroll_stop_event.set()
-        if self._scroll_thread is not None:
-            self._scroll_thread.join(timeout=1.0)
-        self._scroll_thread = None
-
-    def _set_scroll_command(self, amount, batch):
-        with self._scroll_lock:
-            self._scroll_amount = int(amount)
-            self._scroll_batch = int(batch)
-
-    def _clear_scroll_command(self):
-        with self._scroll_lock:
-            self._scroll_amount = 0
-            self._scroll_batch = 0
 
     def _toggle_pause_by_f1(self):
         """
@@ -1412,6 +1468,11 @@ class AutomationEngine:
                 sleep(idle_sleep)
                 continue
 
+            phase = self._special_action_phase_token
+            if self._game_auto_mode_on():
+                sleep(idle_sleep)
+                continue
+
             now_ts = time()
             # 刚按完「1」的短冷却内不再重复触发，避免连按。
             if (now_ts - self._special_action_last_trigger_ts) < SPECIAL_ACTION_REAPPEAR_DELAY_AFTER_ONE_SEC:
@@ -1468,7 +1529,7 @@ class AutomationEngine:
                 )
                 sleep(idle_sleep)
                 continue
-            if self._special_action_should_abort():
+            if self._special_action_should_abort(phase=phase):
                 self._log_special_action_diag(C.SA009, "abort", sens=sensitive_ratio)
                 sleep(idle_sleep)
                 continue
@@ -1482,9 +1543,10 @@ class AutomationEngine:
                 sleep(idle_sleep)
                 continue
             if self.actions.press_main_keyboard_one_after_delay(
-                delay_sec=press_delay_sec, abort_check=self._special_action_should_abort,
+                delay_sec=press_delay_sec,
+                abort_check=lambda: self._special_action_should_abort(phase=phase, check_game_auto=True),
                 token=self._phase_input_token,
-            ):
+            ) and self._special_action_phase_token == phase:
                 self._special_action_last_trigger_ts = now_ts
                 self._special_action_wait_sensitive_rise = True
                 self._special_action_sensitive_baseline = sensitive_ratio
@@ -1812,7 +1874,7 @@ class AutomationEngine:
         self._experiment_cycle_count = 0
         self._save_card_index_to_config(self._experiment_card_index)
 
-    def _complete_startup_return(self):
+    def _complete_startup_return(self, scene=Scene.HOME):
         generation = self.state.resume_generation
         self.state.check_input()
         self._startup_return_pending = False
@@ -1822,21 +1884,23 @@ class AutomationEngine:
         self._resume_finish_pending = False
         self._round_phase = "start"
         self._handled_resume_generation = generation
-        self.state.log("已返回主页面，开始实验初始化")
+        self.state.log(f"已返回{scene.value}，开始实验初始化")
 
-    def _return_home_after_startup_round(self):
-        """只在收尾已确认后按 Esc，并在每次按键前确认仍处于可返回的画面。"""
-        self.state.set_status("启动前实验已结束：按 Esc 返回主页面")
+    def _return_home_after_startup_round(self, scene=None):
+        """只在已确认的游戏画面按 Esc，返回主页面或选择面板后再初始化。"""
+        self.state.set_status("启动：退出当前实验，准备初始化")
         for attempt in range(STARTUP_RETURN_ESC_LIMIT + 1):
-            scene, _ = self._settled_scene(timeout=2.2)
-            if scene is Scene.HOME:
-                self._complete_startup_return()
+            if scene is None:
+                scene, _ = self._settled_scene(timeout=2.2)
+            if scene in (Scene.HOME, Scene.PANEL):
+                self._complete_startup_return(scene)
                 return
             if scene not in STARTUP_RETURN_SCENES or attempt == STARTUP_RETURN_ESC_LIMIT:
-                self._pause_for_scene(f"尚未返回主页面（{scene.value}），请手动返回后继续")
+                self._pause_for_scene(f"尚未返回主页面或实验面板（{scene.value}），请手动返回后继续")
                 return
             self._press_key("esc")
             self.state.wait_input(0.45)
+            scene = None
 
     def _finish_startup_round(self):
         """接管的现有回合，只运行到结束按钮，不点击「再来一次」。"""
@@ -1956,22 +2020,26 @@ class AutomationEngine:
         self._round_phase = "start"
 
     def _run_cum_phase(self, experiment_switch_enabled):
-        # 进度条平衡容差（作用于平滑后的 diff，见下方 EMA）：
-        # 调整为更细更及时：减小死区、提高采样频率。
-        bar_balance_tolerance = 0.010
-        balance_check_interval_sec = 0.30
-        bar_fill_ema_alpha = 0.52
-        # 强约束：默认关闭滚轮，仅在“点击开始后~点击高潮前”临时开启。
-        self._scroll_enabled = False
-        self._clear_scroll_command()
-
         # “点击开始后~点击高潮前”阶段：
         # 若发生女进度条停滞，则按新规则执行恢复，并在恢复后继续留在当前实验。
+        verify_speed_mode = self.config_store.data.get("calibration_done", {}).get("scroll_area", False)
         while True:
-            # 每轮“等待高潮”前重置平滑状态，避免停滞恢复后沿用旧轮次数据。
-            next_balance_check_at = time()
-            bar_fill_ema_b1 = None
-            bar_fill_ema_b2 = None
+            if verify_speed_mode:
+                # 普通开局、暂停后接管运行中回合、停滞恢复后的重新开局都经过这里。
+                if self._wait_if_paused_or_interrupted():
+                    return False
+                if self.actions.ready_to_cum():
+                    break
+                speed_setup = self.actions.ensure_manual_speed_mode()
+                if speed_setup is not SpeedModeSetup.READY:
+                    if self.actions.ready_to_cum():
+                        break
+                    if speed_setup is SpeedModeSetup.NOT_SWITCHED:
+                        return self._pause_for_scene("已点击调速器，但未确认切至 MANUAL；请检查后继续")
+                    return self._pause_for_scene("调速器悬停后未识别 AUTO/MANUAL，未点击；请检查标定")
+            # 新开局／停滞恢复不沿用旧轮次的采样或冷却。
+            balance = BarBalance()
+            next_balance_check_at = monotonic()
             # 流程.md 第8条：女进度条停滞监测（仅实验切换模式）。
             # 首次运行 / 切换实验后 / 每轮点击「开始」后：须先模板匹配到特殊动作按钮，再启动停滞检测（超时见 FEMALE_BAR_STALL_NO_INCREASE_SECONDS）。
             if experiment_switch_enabled:
@@ -1988,8 +2056,6 @@ class AutomationEngine:
             self._phase_input_token = self.state.input_token()
             self._special_action_monitor_active = True
 
-            # 仅在“点击开始后~点击高潮前”阶段启用滚轮纠偏。
-            self._scroll_enabled = True
             stall_detected = False
             try:
                 while not self.actions.ready_to_cum():
@@ -2000,11 +2066,7 @@ class AutomationEngine:
                         stall_detected = True
                         break
                     self.state.log("等待高潮")
-                    now = time()
-                    # 高频闭环：约每 0.4 秒做一次纠偏，避免进度条差距扩散过快。
-                    # 约定固定为：
-                    # - b1 = 女进度条（原上方进度条）
-                    # - b2 = 男进度条（原下方进度条）
+                    now = monotonic()
                     if now >= next_balance_check_at:
                         if self._adopted_untracked_round and not self._experiment_first_stage_done:
                             scene, _ = self._observe_game_scene()
@@ -2013,71 +2075,43 @@ class AutomationEngine:
                                 self._handled_resume_generation = -1
                                 return False
                         b1, b2 = self._get_bar_ratios()
-                        # EMA：用平滑后的填充率算 diff，抑制单帧跳变导致的纠偏方向抖动。
-                        if bar_fill_ema_b1 is None:
-                            bar_fill_ema_b1, bar_fill_ema_b2 = b1, b2
-                        else:
-                            a = bar_fill_ema_alpha
-                            bar_fill_ema_b1 = a * b1 + (1.0 - a) * bar_fill_ema_b1
-                            bar_fill_ema_b2 = a * b2 + (1.0 - a) * bar_fill_ema_b2
-                        diff = bar_fill_ema_b1 - bar_fill_ema_b2
-                        if self.state.debug:
+                        sampled_at = monotonic()
+                        amount = balance.update(b1, b2, sampled_at)
+                        if self.state.debug and balance.filtered is not None:
+                            female, male = balance.filtered
                             log_debug(
                                 self.state.debug,
                                 C.BR001,
                                 raw_f=b1,
                                 raw_m=b2,
-                                ema_f=bar_fill_ema_b1,
-                                ema_m=bar_fill_ema_b2,
-                                diff=diff,
+                                ema_f=female,
+                                ema_m=male,
+                                diff=female - male,
                             )
 
-                        # 仅当平滑后的 |diff| 超出死区才纠偏；力度随 |diff| 分档，并整体压低批次避免过冲。
-                        if abs(diff) > bar_balance_tolerance:
+                        # 每次确认最多发一个短脉冲，没有后台指令残留或重复发送。
+                        if amount:
+                            if self.actions.ready_to_cum():
+                                break
                             self.actions.move_to_scroll_region_center()
-
-                            ad = abs(diff)
-                            # 更细分档：在中小差值区间提供更细腻纠偏。
-                            if ad > 0.18:
-                                scroll_count = 24
-                            elif ad > 0.12:
-                                scroll_count = 20
-                            elif ad > 0.08:
-                                scroll_count = 16
-                            elif ad > 0.05:
-                                scroll_count = 12
-                            elif ad > 0.025:
-                                scroll_count = 9
-                            else:
-                                scroll_count = 6
-
-                            # 临近满条时略加大纠偏，但增量减半以减轻末端抖动。
-                            if max(bar_fill_ema_b1, bar_fill_ema_b2) > 0.85 and abs(diff) > bar_balance_tolerance:
-                                scroll_count += 4
-
-                            scroll_count = max(4, min(28, scroll_count))
-
-                            # 速度纠偏：滚轮方向相对上一版整体取反（pyautogui.scroll 正数为常见“向上滚”语义）。
-                            if diff > 0:
-                                # 女进度条 > 男进度条：原方向取反后使用 +360。
-                                if self.state.debug:
-                                    log_debug(self.state.debug, C.BR001, dir="up", count=scroll_count)
-                                self._set_scroll_command(+360, scroll_count)
-                            else:
-                                # 女进度条 < 男进度条：原方向取反后使用 -360。
-                                if self.state.debug:
-                                    log_debug(self.state.debug, C.BR001, dir="down", count=scroll_count)
-                                self._set_scroll_command(-360, scroll_count)
-                        else:
-                            # 差值已在容差内：暂停副线程滚轮输出，避免多余扰动。
-                            self._clear_scroll_command()
-                        next_balance_check_at = now + balance_check_interval_sec
+                            if verify_speed_mode:
+                                # 其他操作可能移开鼠标；等调速器重开，并在发滚轮前复查阶段。
+                                manual_ready = self.actions.wait_for_manual_speed_mode()
+                                if self.actions.ready_to_cum():
+                                    break
+                                if not manual_ready:
+                                    return self._pause_for_scene(
+                                        "滚轮未发送：未确认调速器已展开并处于 MANUAL，请检查后继续"
+                                    )
+                            self.actions.scroll(amount)
+                            if self.state.debug:
+                                log_debug(self.state.debug, C.BR001, dir="up" if amount > 0 else "down",
+                                          count=abs(amount) // WHEEL_NOTCH)
+                        next_balance_check_at = sampled_at + BALANCE_SAMPLE_INTERVAL
                     # 主线程优先响应按钮检测，轮询频率高于滚轮参数刷新频率。
                     self.state.wait_input(0.06)
             finally:
-                # 无论正常进入高潮、手动中断或异常，都立即停滚轮并停用停滞监测。
-                self._scroll_enabled = False
-                self._clear_scroll_command()
+                # 阶段结束或中断时停用监测线程；滚轮只由上述循环发送。
                 self._female_bar_monitor_active = False
                 self._special_action_monitor_active = False
                 # 离开阶段：递增令牌，使特殊动作线程内任何未完成的延迟按键被取消。
@@ -2086,7 +2120,7 @@ class AutomationEngine:
             if not stall_detected:
                 break
 
-            if not self._recover_after_female_bar_stall(bar_balance_tolerance=bar_balance_tolerance):
+            if not self._recover_after_female_bar_stall(bar_balance_tolerance=0.010):
                 return
 
         while self.actions.ready_to_cum():
@@ -2166,7 +2200,6 @@ class AutomationEngine:
 
     def run_forever(self):
         self._register_hotkeys()
-        self._start_scroll_worker()
         self._start_female_bar_monitor()
         self._start_special_action_monitor()
         self._scene_stop.clear()
@@ -2204,9 +2237,6 @@ class AutomationEngine:
                 sr=self._runtime_start_click_recovery_count,
                 final=1,
             )
-            self._scroll_enabled = False
-            self._clear_scroll_command()
-            self._stop_scroll_worker()
             self._stop_female_bar_monitor()
             self._stop_special_action_monitor()
             self._scene_stop.set()

@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import cv2
 import numpy as np
@@ -95,7 +95,7 @@ class SceneTests(unittest.TestCase):
             self.assertEqual(config["experiment_reset_points"], [])
             save_profile.assert_not_called()
             overlay.save()
-            save_profile.assert_called_once_with(config, 1024, 640)
+            save_profile.assert_called_once_with(config, 1024, 640, item_key=EXPERIMENT_RESET_TEMPLATE)
         self.assertTrue(config["calibration_done"][EXPERIMENT_RESET_TEMPLATE])
         self.assertEqual(config["experiment_reset_points"], [[876 / 1024, 60 / 640]])
         self.assertTrue(write.call_args.args[0].endswith("custom_experiment_reset_button.png"))
@@ -120,6 +120,7 @@ class ResumeTests(unittest.TestCase):
         self.engine._settled_scene = Mock(return_value=(scene, frozenset(matched)))
 
     def test_resume_clicks_climax_before_bootstrap_or_finish(self):
+        self.engine._experiment_first_stage_done = True
         self.see(Scene.CLIMAX, "cum2", "finish", "start")
         self.game.cum.return_value = True
         with patch.object(self.engine, "_run_finish_phase") as finish:
@@ -130,7 +131,7 @@ class ResumeTests(unittest.TestCase):
         self.assertTrue(self.engine._after_climax)
 
     def test_resume_ongoing_round_does_not_click_start_or_reopen_panel(self):
-        self.see(Scene.RUNNING, "special_action_button")
+        self.see(Scene.RUNNING, "special_action_button", "recover_stamina_button")
         with patch.object(self.engine, "_run_cum_phase", return_value=False) as main:
             self.engine.loop_once()
             main.assert_called_once_with(False)  # 卡号未知，不计入自动换卡。
@@ -139,7 +140,7 @@ class ResumeTests(unittest.TestCase):
 
     def test_startup_ready_finishes_existing_round_before_initialization(self):
         self.engine._settled_scene = Mock(side_effect=[
-            (Scene.READY, frozenset(("start",))),
+            (Scene.READY, frozenset(("start", "recover_stamina_button"))),
             (Scene.FINISHED, frozenset(("finish",))),
             (Scene.FINISHED, frozenset(("finish",))),
             (Scene.DEPLOYED, frozenset(("recover_stamina_button",))),
@@ -187,7 +188,7 @@ class ResumeTests(unittest.TestCase):
 
     def test_startup_at_climax_completes_playback_then_returns_home(self):
         self.engine._settled_scene = Mock(side_effect=[
-            (Scene.CLIMAX, frozenset(("cum2",))),
+            (Scene.CLIMAX, frozenset(("cum2", "recover_stamina_button"))),
             (Scene.PLAYBACK, frozenset()),
             (Scene.FINISHED, frozenset(("finish",))),
             (Scene.FINISHED, frozenset(("finish",))),
@@ -204,6 +205,54 @@ class ResumeTests(unittest.TestCase):
         self.game.press_key.assert_called_once_with("esc")
         self.game.finish.assert_not_called()
         self.engine._run_experiment_switch_bootstrap.assert_not_called()
+
+    def test_startup_without_recover_exits_existing_experiment_before_initializing(self):
+        for scene, matched in (
+            (Scene.PREVIEW, {"experiment_selected_flag"}),
+            (Scene.DEPLOYED, set()),
+            (Scene.READY, {"start"}),
+            (Scene.RUNNING, {"special_action_button"}),
+            (Scene.CLIMAX, {"cum_single"}),
+        ):
+            with self.subTest(scene=scene):
+                self.engine._handled_resume_generation = 0
+                self.game.reset_mock()
+                self.engine._run_experiment_switch_bootstrap.reset_mock(return_value=True)
+                self.engine._run_experiment_switch_bootstrap.return_value = False
+                self.engine._settled_scene = Mock(side_effect=[
+                    (scene, frozenset(matched)),
+                    (Scene.HOME, frozenset()),
+                ])
+                original_index = self.engine._experiment_card_index
+                with patch.object(self.state, "wait_input"):
+                    self.engine.loop_once()
+                    self.engine._run_experiment_switch_bootstrap.assert_not_called()
+                    self.engine.loop_once()
+                self.assertEqual(self.game.mock_calls, [call.press_key("esc")])
+                self.assertFalse(self.engine._startup_return_pending)
+                self.assertEqual(self.engine._experiment_card_index, original_index)
+                self.engine._run_experiment_switch_bootstrap.assert_called_once_with()
+
+    def test_startup_without_recover_stops_escaping_once_selection_panel_opens(self):
+        self.engine._settled_scene = Mock(side_effect=[
+            (Scene.RUNNING, frozenset({"special_action_button"})),
+            (Scene.PANEL, frozenset({EXPERIMENT_RESET_TEMPLATE})),
+        ])
+        self.engine._run_experiment_switch_bootstrap.return_value = False
+        with patch.object(self.state, "wait_input"):
+            self.engine.loop_once()
+            self.engine.loop_once()
+        self.game.press_key.assert_called_once_with("esc")
+        self.engine._run_experiment_switch_bootstrap.assert_called_once_with()
+
+    def test_resuming_an_already_adopted_round_does_not_abort_when_recover_is_gone(self):
+        self.engine._experiment_switch_bootstrapped = True
+        self.engine._adopted_untracked_round = True
+        self.see(Scene.RUNNING, "special_action_button")
+        with patch.object(self.engine, "_run_cum_phase", return_value=False) as run:
+            self.engine.loop_once()
+        run.assert_called_once_with(False)
+        self.game.press_key.assert_not_called()
 
     def test_startup_return_does_not_press_esc_in_unconfirmed_scene(self):
         self.engine._startup_return_pending = True
@@ -322,6 +371,46 @@ class ResumeTests(unittest.TestCase):
         self.game.deploy_experiment_with_retry.assert_not_called()
         self.engine._run_experiment_switch_bootstrap.assert_called_once()
 
+    def test_failed_deployment_skips_card_when_selection_flag_remains_despite_bar_track(self):
+        self.engine._deployment_pending = True
+        self.engine._experiment_card_index = 4
+        self.engine._observe_game_scene = Mock(return_value=(
+            Scene.DEPLOYED, frozenset({"experiment_selected_flag"}),
+        ))
+        with patch.object(self.state, "wait_input"):
+            self.assertFalse(self.engine._handle_failed_deployment())
+        self.assertEqual(self.engine._observe_game_scene.call_count, 2)
+        self.assertEqual(self.engine._experiment_card_index, 5)
+        self.assertTrue(self.engine._switch_target_pending)
+        self.assertFalse(self.engine._deployment_pending)
+        self.assertFalse(self.state.manual_pause)
+
+    def test_failed_deployment_does_not_skip_on_a_single_selection_flag_frame(self):
+        self.engine._deployment_pending = True
+        self.engine._experiment_card_index = 4
+        self.engine._observe_game_scene = Mock(side_effect=[
+            (Scene.DEPLOYED, frozenset({"experiment_selected_flag"})),
+            (Scene.HOME, frozenset()),
+            (Scene.HOME, frozenset()),
+        ])
+        with patch.object(self.state, "wait_input"):
+            self.assertFalse(self.engine._handle_failed_deployment())
+        self.assertEqual(self.engine._experiment_card_index, 4)
+        self.assertTrue(self.engine._deployment_pending)
+        self.assertFalse(self.engine._switch_target_pending)
+        self.assertTrue(self.state.manual_pause)
+        self.assertIn("主页面", self.state.current_status)
+
+    def test_selection_flag_does_not_override_recovery_button_or_active_round(self):
+        for scene, matched in (
+            (Scene.DEPLOYED, {"experiment_selected_flag", "recover_stamina_button"}),
+            (Scene.RUNNING, {"experiment_selected_flag", "special_action_button"}),
+        ):
+            with self.subTest(scene=scene):
+                self.engine._observe_game_scene = Mock(return_value=(scene, frozenset(matched)))
+                with patch.object(self.state, "wait_input"):
+                    self.assertEqual(self.engine._settled_scene(checking_deployment=True), (scene, frozenset(matched)))
+
     def test_scene_monitor_logs_condition_only_when_phase_changes(self):
         self.engine._scene_stop = Mock()
         self.engine._scene_stop.is_set.side_effect = (False, False, False, True)
@@ -383,24 +472,43 @@ class ResumeTests(unittest.TestCase):
         self.game.click_experiment_reset.assert_called_once()
         self.game.click_body_part.assert_called_once_with(2)
 
-    def test_reset_uses_saved_point_and_only_its_template(self):
+    def test_reset_matches_before_hover_and_moves_cursor_away_after_release(self):
         window = Mock()
         window.denormalize_point.return_value = (215, 83)
+        window.get_window_region.return_value = (-885, 3, 1280, 800)
         vision = Mock()
         vision.layout.points.return_value = [[0.86, 0.1]]
         game = GameActions(SimpleNamespace(data=self.config), self.state, window, vision)
-        game._move_to = Mock()
-        clicked = Mock()
+        events = Mock()
+        game._move_to = events.move
+        # 悬停后图标高亮并出现提示，普通模板无法再次匹配。
+        vision.match.side_effect = lambda _: None if events.move.called else (215, 83)
+        events.attach_mock(vision.match, "match")
         with (patch("autofdx.actions._send_left_button", return_value=True) as mouse,
               patch.object(self.state, "wait_input")):
-            self.assertTrue(game.click_experiment_reset(on_clicked=clicked))
-        game._move_to.assert_called_once_with(215, 83)
-        window.denormalize_point.assert_called_once_with([0.86, 0.1])
-        self.assertEqual([call.args for call in vision.match.call_args_list], [
-            (EXPERIMENT_RESET_TEMPLATE,), (EXPERIMENT_RESET_TEMPLATE,),
+            events.attach_mock(mouse, "mouse")
+            self.assertTrue(game.click_experiment_reset(on_clicked=events.clicked))
+        self.assertEqual(events.mock_calls, [
+            call.match(EXPERIMENT_RESET_TEMPLATE), call.move(215, 83),
+            call.mouse(), call.mouse(up=True), call.clicked(), call.move(-245, 603),
         ])
-        self.assertEqual(mouse.call_count, 2)
-        clicked.assert_called_once_with()
+        window.denormalize_point.assert_called_once_with([0.86, 0.1])
+
+    def test_reset_does_not_click_without_panel_confirmation(self):
+        window, vision = Mock(), Mock()
+        window.denormalize_point.return_value = (215, 83)
+        vision.layout.points.return_value = [[0.86, 0.1]]
+        vision.match.return_value = None
+        game = GameActions(SimpleNamespace(data=self.config), self.state, window, vision)
+        game._move_to = Mock()
+        on_clicked = Mock()
+
+        with patch("autofdx.actions._send_left_button") as mouse:
+            self.assertFalse(game.click_experiment_reset(on_clicked=on_clicked))
+        vision.match.assert_called_once_with(EXPERIMENT_RESET_TEMPLATE)
+        game._move_to.assert_not_called()
+        mouse.assert_not_called()
+        on_clicked.assert_not_called()
 
     def test_f1_releases_reset_and_records_the_click_once(self):
         window, vision = Mock(), Mock()
@@ -422,6 +530,7 @@ class ResumeTests(unittest.TestCase):
         mouse.assert_called_with(up=True)
         self.assertEqual(mouse.call_count, 2)
         on_clicked.assert_called_once_with()
+        game._move_to.assert_called_once_with(215, 83)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ import ctypes
 import sys
 import threading
 from ctypes import wintypes
+from enum import Enum, auto
 from time import monotonic
 
 import cv2
@@ -12,6 +13,17 @@ from . import log_codes as C
 from .config import EXPERIMENT_RESET_TEMPLATE
 from .run_log import log, log_debug
 from .state import InputCancelled
+from .vision_service import LIKE_POOL_SEGMENT_COUNT
+
+LIKE_CLICK_INTERVAL_SEC = 0.5
+LIKE_NO_RESPONSE_TIMEOUT_SEC = 2.0
+LIKE_POOL_SAMPLE_INTERVAL_SEC = 0.1
+
+class SpeedModeSetup(Enum):
+    READY = auto()
+    UNREADABLE = auto()
+    NOT_SWITCHED = auto()
+
 
 # ---------------------------------------------------------------------------
 # SendInput 底层鼠标移动（仅 Windows）
@@ -315,6 +327,33 @@ class GameActions:
     def ready_to_start(self):
         return self.vision_service.match("start")
 
+    def _wait_for_player_list(self, *, open_only=False, timeout_sec=1.2):
+        deadline = monotonic() + timeout_sec
+        previous = None
+        while monotonic() < deadline:
+            status, point = self.vision_service.observe_player_list()
+            if status is not None and status == previous and (not open_only or status == "open"):
+                return status, point
+            previous = status
+            self.state.wait_input(0.10)
+        return None, None
+
+    def ensure_player_list_open(self):
+        """只在连续确认收起时点标签一次，然后确认列表已展开。"""
+        status, point = self._wait_for_player_list()
+        if status == "open":
+            return True
+        if status != "closed" or point is None:
+            return False
+        self._move_to(*point)
+        self.state.wait_input(0.08)
+        if not self.ready_to_start():
+            return False
+        self._left_click()
+        self._move_cursor_to_game_center()
+        status, _ = self._wait_for_player_list(open_only=True)
+        return status == "open"
+
     def ready_to_cum(self):
         key = f"cum{self.state.cum_mode}"
         return self.vision_service.match(key)
@@ -433,12 +472,56 @@ class GameActions:
 
         return self._click_with_disappear_retry("finish", _click_once)
 
+    def _speed_control_geometry(self):
+        region = self.window_service.get_window_region()
+        left, top, width, height = region
+        x1, y1, x2, y2 = self.layout.scroll_region(width, height) or self.config["scroll_region"]
+        center = (int(left + (x1 + x2) * width / 2), int(top + (y1 + y2) * height / 2))
+        size = (round((x2 - x1) * width), round((y2 - y1) * height))
+        return region, center, size
+
     def move_to_scroll_region_center(self):
-        r = self.layout.scroll_region() or self.config["scroll_region"]
-        left, top, width, height = self.window_service.get_window_region()
-        x = int(left + (r[0] + r[2]) * width / 2)
-        y = int(top + (r[1] + r[3]) * height / 2)
-        self._move_to(x, y)
+        _, center, _ = self._speed_control_geometry()
+        self._move_to(*center)
+
+    def _wait_for_speed_mode(self, geometry, *, only=None, timeout=1.0, frames=2):
+        deadline = monotonic() + timeout
+        last, count = None, 0
+        while monotonic() < deadline:
+            self.state.check_input()
+            if self.window_service.get_window_region() != geometry[0]:
+                return None
+            mode = self.vision_service.observe_speed_mode(*geometry)
+            if mode not in ("manual", "auto") or (only is not None and mode != only):
+                last, count = None, 0
+            else:
+                count = count + 1 if mode == last else 1
+                last = mode
+                if count >= frames:
+                    return mode
+            self.state.wait_input(0.07)
+        return None
+
+    def ensure_manual_speed_mode(self):
+        """Hover to expand, then toggle once only if the expanded AUTO label is stable."""
+        geometry = self._speed_control_geometry()
+        _, center, _ = geometry
+        self._move_to(*center)
+        mode = self._wait_for_speed_mode(geometry, timeout=1.5)
+        if mode == "manual":
+            return SpeedModeSetup.READY
+        if mode != "auto" or self.window_service.get_window_region() != geometry[0] or self.ready_to_cum():
+            return SpeedModeSetup.UNREADABLE
+        self._left_click()
+        self.state.log("调速器识别为 AUTO，已发出一次切换点击")
+        if self._wait_for_speed_mode(geometry, only="manual", timeout=1.5) == "manual":
+            return SpeedModeSetup.READY
+        return SpeedModeSetup.NOT_SWITCHED
+
+    def wait_for_manual_speed_mode(self):
+        """For wheel events, wait for the hover animation without ever toggling."""
+        return self._wait_for_speed_mode(self._speed_control_geometry(), only="manual", timeout=0.55,
+                                         frames=1) == "manual"
 
     def _point_by_1based_index(self, points, index_1based):
         """
@@ -475,15 +558,14 @@ class GameActions:
         self.state.wait_input(0.12)
 
     def click_experiment_reset(self, *, on_clicked):
-        """只在重置按钮仍可见时点标定坐标；松开鼠标时记录已执行。"""
+        """只在重置按钮仍可见时点标定坐标；松开鼠标后避开按钮。"""
         points = self.layout.points("experiment_reset_points") or self.config.get("experiment_reset_points", [])
         point = self._point_by_1based_index(points, 1)
+        # 在移入前确认面板。鼠标悬停会高亮按钮并显示提示，不能再用普通模板确认。
         if point is None or not self.has_experiment_panel():
             return False
         self._move_to(*point)
         self.state.wait_input(0.08)
-        if not self.has_experiment_panel():
-            return False
 
         def release():
             sent = _send_left_button(up=True)
@@ -492,7 +574,14 @@ class GameActions:
                 on_clicked()
             return sent
 
-        return self.state.hold_input(_send_left_button, release, 0.035)
+        if not self.state.hold_input(_send_left_button, release, 0.035):
+            return False
+
+        # 重置按钮仍用于识别实验面板。停在窗口内远离落点的一侧，避免遮住按钮或撞到屏幕边缘。
+        left, top, width, height = self.window_service.get_window_region()
+        park_y = top + (3 * height // 4 if point[1] < top + height // 2 else height // 4)
+        self._move_to(left + width // 2, park_y)
+        return True
 
     def click_body_part(self, index_1based):
         """
@@ -1240,41 +1329,50 @@ class GameActions:
         log(C.DP003, reason="no_start_switch", ws=ws)
         return False
 
-    def _click_with_interval(self, x, y, count, interval_sec):
-        """
-        在固定坐标执行重复点击，并在两次点击之间保持给定间隔。
-        该方法用于“点赞用户按钮”的节奏控制，避免点击过快导致漏触发。
-        """
-        self._move_to(x, y)
-        self.state.wait_input(0.08)
-        for i in range(count):
-            self._left_click()
-            if i < count - 1:
-                self.state.wait_input(interval_sec)
+    def _watch_like_consumption(self, before):
+        """有稳定消耗则提早继续；没响应仍留足两秒，忽略单帧掉格。"""
+        clicked_at = monotonic()
+        lower_frames = 0
+        while True:
+            self.state.wait_input(LIKE_POOL_SAMPLE_INTERVAL_SEC)
+            remaining = self.vision_service.like_pool_blue_fill_ratio(require_visible=True)
+            if remaining is not None and before - remaining >= 1 / LIKE_POOL_SEGMENT_COUNT - 1e-6:
+                lower_frames += 1
+            else:
+                lower_frames = 0
+            elapsed = monotonic() - clicked_at
+            if lower_frames >= 2 and elapsed >= LIKE_CLICK_INTERVAL_SEC:
+                return True, remaining
+            # 刚好到超时才第一次掉格时，再等一帧区分消费动画和误读。
+            if elapsed >= LIKE_NO_RESPONSE_TIMEOUT_SEC and lower_frames != 1:
+                return False, remaining
 
     def give(self):
-        points = self.layout.points("like_points")
-        # 点位顺序约定：
-        # [0..2] = 用户1/2/3
-        # [3..5] = 点赞用户1/2/3
-        # 若点位未完整标定，直接跳过，避免点错位置。
-        if len(points) < 6:
+        """哪位用户能消耗赞池就留在哪位；两秒没有消耗才尝试下一位。"""
+        points = self.layout.points("like_points") or self.config.get("like_points", [])
+        targets = [self._point_by_1based_index(points, index) for index in range(1, 7)]
+        if any(point is None for point in targets):
             return
 
-        # 按业务固定流程执行三组：
-        # 用户1 -> 点赞用户1，用户2 -> 点赞用户2，用户3 -> 点赞用户3
-        for idx in range(3):
-            user_x, user_y = self.window_service.denormalize_point(points[idx])
-            like_x, like_y = self.window_service.denormalize_point(points[idx + 3])
-
-            # 第一步：点击“用户N”一次（按你的要求去掉去抖双击）。
-            self._click_with_interval(user_x, user_y, count=1, interval_sec=0.12)
+        read_pool = self.vision_service.like_pool_blue_fill_ratio
+        remaining = read_pool(require_visible=True)
+        # 一轮最多消费十格，另留三个候选人的未响应尝试。
+        attempts_left = LIKE_POOL_SEGMENT_COUNT + 3
+        for user, like in zip(targets[:3], targets[3:]):
+            if remaining is None or remaining <= 0 or attempts_left <= 0 or not self.config.get("like_enabled", True):
+                return
+            self._click_point(user)
             self.state.wait_input(0.15)
-
-            # 第二步：点击“点赞用户N”三次（略增到 120ms 间隔）。
-            self._click_with_interval(like_x, like_y, count=3, interval_sec=0.12)
-            self.state.wait_input(0.15)
-
-            # 第三步：继续点击“点赞用户N”三次（略增到 220ms 间隔）。
-            self._click_with_interval(like_x, like_y, count=3, interval_sec=0.22)
-            self.state.wait_input(0.18)
+            while attempts_left > 0 and self.config.get("like_enabled", True):
+                self._move_to(*like)
+                self.state.wait_input(0.08)
+                before = read_pool(require_visible=True)
+                if before is None or before <= 0 or not self.config.get("like_enabled", True):
+                    return
+                self._left_click()
+                attempts_left -= 1
+                consumed, remaining = self._watch_like_consumption(before)
+                if remaining is None or remaining <= 0:
+                    return
+                if not consumed:
+                    break

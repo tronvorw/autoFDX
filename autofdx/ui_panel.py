@@ -1,9 +1,13 @@
 """Presentation and navigation for the floating control panel."""
 
+from pathlib import Path
 import tkinter as tk
 from tkinter import font, ttk
+from typing import NamedTuple
 
-from .config import APP_VERSION, CALIBRATION_ITEMS, EXPERIMENT_RESET_TEMPLATE
+from PIL import Image, ImageTk
+
+from .config import APP_VERSION, CALIBRATION_ITEMS, EXPERIMENT_RESET_TEMPLATE, PLAYER_LIST_TEMPLATES
 from .ui_theme import (
     ACCENT, AMBER, BG_APP, BG_CARD, BG_SUBCARD, BORDER, FG_MUTED, FONT,
     button, label,
@@ -18,11 +22,18 @@ CALIBRATION_GROUPS = (
         EXPERIMENT_RESET_TEMPLATE, "experiment_selected_flag", "recover_stamina_button", "experiment_switch",
         "body_part_switch", "pull_new_experiment_scroll",
     )),
-    ("游戏界面", ("game_pause_menu", "game_settings")),
+    ("游戏界面", ("game_pause_menu", "game_settings", *PLAYER_LIST_TEMPLATES)),
     ("自动补充体力", ("stamina_insufficient_icon", "stamina_supplement_button", "use_gel_confirm")),
     ("点赞", ("like_pool", "like1", "like2", "like3", "like4", "like5", "like6")),
 )
 CALIBRATION_LABELS = dict(CALIBRATION_ITEMS)
+_THUMB_SIZE = (44, 30)
+
+
+class _TemplatePreview(NamedTuple):
+    stamp: tuple[Path, int, int]
+    original: Image.Image | None
+    thumbnail: ImageTk.PhotoImage | None
 
 
 def _surface(parent, **kwargs):
@@ -98,8 +109,14 @@ class CalibrationPage(ScrollPanel):
         self._done = None
         self._columns = 2
         self._tile_font = font.Font(root=parent, family=FONT, size=10)
-        self._min_tile = max(self._tile_font.measure(s) for s in CALIBRATION_LABELS.values()) + 34
+        self._title_widths = {key: self._tile_font.measure(s) for key, s in CALIBRATION_LABELS.items()}
+        self._min_tile = max(self._title_widths.values()) + 34
+        self._previews = {}
+        self._preview_window = self._preview_photo = self._preview_job = self._preview_key = None
+        self._scroll_fraction = None
+        self.canvas.configure(yscrollcommand=self._scroll_changed)
         self.canvas.bind("<Configure>", self._on_width, add="+")
+        self.bind("<Unmap>", lambda _event: self.hide_template_preview(), add="+")
 
         toolbar = tk.Frame(self, bg=BG_CARD)
         toolbar.pack(fill="x", before=self.viewport, padx=12, pady=(10, 4))
@@ -121,6 +138,8 @@ class CalibrationPage(ScrollPanel):
         self._empty = label(self.body, "所有项目均已标定", fg=ACCENT)
         self._groups = []
         self.items = {}
+        self._rows = {}
+        self._thumbnails = {}
         for title, keys in CALIBRATION_GROUPS:
             group = tk.Frame(self.body, bg=BG_CARD)
             heading = tk.Frame(group, bg=BG_CARD)
@@ -131,13 +150,25 @@ class CalibrationPage(ScrollPanel):
             grid = tk.Frame(group, bg=BG_CARD)
             grid.pack(fill="x")
             for key in keys:
-                tile = button(grid, CALIBRATION_LABELS[key], lambda k=key: on_item(k), "Tile.TButton")
+                row = tk.Frame(grid, bg=BG_SUBCARD)
+                tile = button(row, CALIBRATION_LABELS[key], lambda k=key: on_item(k), "Tile.TButton")
+                tile.pack(fill="both", expand=True)
                 tile.bind("<FocusIn>", lambda event: self.reveal(event.widget), add="+")
+                thumb = tk.Label(row, bg=BG_SUBCARD, bd=0, highlightthickness=0, padx=0, pady=0,
+                                 cursor="hand2")
+                thumb.bind("<Enter>", lambda _event, k=key: self._schedule_template_preview(k))
+                thumb.bind("<Leave>", lambda _event: self.hide_template_preview())
+                thumb.bind("<Button-1>", lambda _event, control=tile: self._invoke_tile(control))
                 self.items[key] = tile
+                self._rows[key] = row
+                self._thumbnails[key] = thumb
             self._groups.append((group, grid, count, keys))
 
     def _on_width(self, event):
-        columns = min(3, max(1, (event.width - 24) // self._min_tile))
+        self._fit_columns(event.width)
+
+    def _fit_columns(self, width):
+        columns = min(3, max(1, (width - 24) // self._min_tile))
         if columns != self._columns:
             self._columns = columns
             self._layout_tiles()
@@ -151,8 +182,10 @@ class CalibrationPage(ScrollPanel):
         self._layout_tiles()
         self.reset_scroll()
 
-    def refresh(self, done_map):
+    def refresh(self, done_map, template_paths=None):
         done = {key for key, _ in CALIBRATION_ITEMS if done_map.get(key)}
+        if template_paths is not None:
+            self._refresh_thumbnails(done, template_paths)
         if self._done == done:
             return
         self._done = done
@@ -166,6 +199,117 @@ class CalibrationPage(ScrollPanel):
             tile.state(["disabled"] if locked else ["!disabled"])
         self._layout_tiles()
 
+    def _refresh_thumbnails(self, done, paths):
+        changed = False
+        for key in set(self._previews) | (done & paths.keys()):
+            info = None
+            if key in done and key in paths:
+                try:
+                    path = Path(paths[key])
+                    stat = path.stat()
+                    info = (path, stat.st_mtime_ns, stat.st_size)
+                except (OSError, ValueError):
+                    pass
+            previous = self._previews.get(key)
+            if (previous.stamp if previous else None) == info:
+                continue
+            changed = True
+            if self._preview_key == key:
+                self.hide_template_preview()
+            thumb = self._thumbnails[key]
+            original = photo = None
+            if info is not None:
+                try:
+                    with Image.open(info[0]) as source:
+                        original = source.convert("RGBA")
+                    resized = original.copy()
+                    resized.thumbnail(_THUMB_SIZE, Image.Resampling.LANCZOS)
+                    photo = ImageTk.PhotoImage(resized, master=self)
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    pass
+                self._previews[key] = _TemplatePreview(info, original, photo)
+            else:
+                self._previews.pop(key, None)
+            thumb.configure(image=photo if photo is not None else "")
+            if photo is None:
+                thumb.pack_forget()
+            else:
+                thumb.pack(side="right", before=self.items[key], padx=(3, 5))
+        if changed:
+            self._min_tile = max(
+                title_width + 34 + (self._previews[key].thumbnail.width() + 8
+                                    if key in self._previews and self._previews[key].thumbnail else 0)
+                for key, title_width in self._title_widths.items()
+            )
+            self._fit_columns(self.canvas.winfo_width())
+
+    def _invoke_tile(self, tile):
+        self.hide_template_preview()
+        tile.invoke()
+
+    def _scroll_changed(self, first, last):
+        fraction = (first, last)
+        if fraction != self._scroll_fraction:
+            self._scroll_fraction = fraction
+            self.hide_template_preview()
+        self.scrollbar.set(first, last)
+
+    def hide_template_preview(self):
+        if self._preview_job is not None:
+            self.after_cancel(self._preview_job)
+            self._preview_job = None
+        if self._preview_window is not None:
+            self._preview_window.destroy()
+            self._preview_window = None
+        self._preview_photo = self._preview_key = None
+
+    def _schedule_template_preview(self, key):
+        self.hide_template_preview()
+        if key in self._previews and self._previews[key].thumbnail is not None:
+            self._preview_key = key
+            self._preview_job = self.after(250, self._show_template_preview, key)
+
+    def _show_template_preview(self, key):
+        self._preview_job = None
+        thumb = self._thumbnails[key]
+        preview = self._previews.get(key)
+        if key != self._preview_key or preview is None or preview.original is None or not thumb.winfo_ismapped():
+            return
+        sx, sy = self.winfo_vrootx(), self.winfo_vrooty()
+        sw, sh = self.winfo_vrootwidth(), self.winfo_vrootheight()
+        original = preview.original
+        scale = min(4.0, min(480, max(1, sw - 30)) / original.width,
+                    min(320, max(1, sh - 56)) / original.height)
+        size = max(1, round(original.width * scale)), max(1, round(original.height * scale))
+        image = original.resize(size, Image.Resampling.NEAREST if scale >= 1 else Image.Resampling.LANCZOS)
+        popup = self._preview_window = tk.Toplevel(self)
+        popup.withdraw()
+        popup.overrideredirect(True)
+        popup.transient(self.winfo_toplevel())
+        popup.attributes("-topmost", True)
+        card = _surface(popup, padx=7, pady=6)
+        card.pack()
+        label(card, f"{CALIBRATION_LABELS[key]} · {original.width}×{original.height}",
+              size=9, fg=FG_MUTED).pack(anchor="w", pady=(0, 4))
+        self._preview_photo = ImageTk.PhotoImage(image, master=popup)
+        tk.Label(card, image=self._preview_photo, bg=BG_APP, bd=0).pack()
+        popup.update_idletasks()
+        if self._preview_window is not popup:
+            return
+        w, h = popup.winfo_reqwidth(), popup.winfo_reqheight()
+        tx, ty = thumb.winfo_rootx(), thumb.winfo_rooty()
+        x, y = tx + thumb.winfo_width() + 7, ty
+        if x + w > sx + sw:
+            x = tx - w - 7
+        if x < sx:
+            x = max(sx, min(tx, sx + sw - w))
+            y = ty + thumb.winfo_height() + 7
+            if y + h > sy + sh:
+                y = ty - h - 7
+        y = max(sy, min(y, sy + sh - h))
+        popup.geometry(f"+{x}+{y}")
+        popup.deiconify()
+
     def _draw_progress(self):
         fill_width = int(self._progress.winfo_width() * len(self._done or ()) / len(CALIBRATION_ITEMS))
         self._progress.coords(self._fill, 0, 0, fill_width, 4)
@@ -173,12 +317,13 @@ class CalibrationPage(ScrollPanel):
     def _layout_tiles(self):
         if self._done is None:
             return
+        self.hide_template_preview()
         self._empty.pack_forget()
         visible_groups = 0
         for group, grid, count, keys in self._groups:
             group.pack_forget()
             for key in keys:
-                self.items[key].grid_forget()
+                self._rows[key].grid_forget()
             visible_keys = [key for key in keys if not self._only_pending or key not in self._done]
             if not visible_keys:
                 continue
@@ -189,7 +334,7 @@ class CalibrationPage(ScrollPanel):
                 grid.columnconfigure(col, weight=int(col < self._columns), uniform="tiles" if col < self._columns else "")
             for i, key in enumerate(visible_keys):
                 row, col = divmod(i, self._columns)
-                self.items[key].grid(row=row, column=col, sticky="ew", padx=(0, 5), pady=(0, 5))
+                self._rows[key].grid(row=row, column=col, sticky="nsew", padx=(0, 5), pady=(0, 5))
         if not visible_groups:
             self._empty.pack(fill="x", pady=24)
 
@@ -230,7 +375,7 @@ class SettingsPage(ScrollPanel):
 
 
 class ControlPanel:
-    def __init__(self, root, *, pause, exit_app, toggle_pin, select_page, trigger_item,
+    def __init__(self, root, *, pause, exit_app, restart_app, toggle_pin, select_page, trigger_item,
                  force_like, force_like_var, preview=None):
         self.root = root
         self.page = None
@@ -250,6 +395,8 @@ class ControlPanel:
         button(title, "✕", exit_app, "Close.TButton", width=2).pack(side="right")
         self.pin_button = button(title, "置顶中", toggle_pin, "Quiet.TButton", width=7)
         self.pin_button.pack(side="right", padx=(0, 6))
+        self.restart_button = button(title, "重启", restart_app, "Quiet.TButton")
+        self.restart_button.pack(side="right", padx=(0, 6))
         self.title = title
 
         status = _surface(self.frame, padx=10, pady=6)
@@ -373,6 +520,8 @@ class ControlPanel:
         if self.page == page:
             return
         if self.page is not None:
+            if self.page == "calibration":
+                self.calibration.hide_template_preview()
             self.pages[self.page].pack_forget()
         self.page = page
         self.calibration_button.configure(style="Selected.TButton" if page == "calibration" else "Panel.TButton")

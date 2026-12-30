@@ -5,12 +5,15 @@ import threading
 import cv2
 import numpy as np
 
+from .auto_mode_vision import auto_mode_search_rect, detect_auto_mode
 from .capture import shared_capture
-from .config import EXPERIMENT_RESET_TEMPLATE, PROJECT_ROOT, TEMPLATES_DIR
+from .config import EXPERIMENT_RESET_TEMPLATE, PLAYER_LIST_TEMPLATES, PROJECT_ROOT, TEMPLATES_DIR
 from .layout_adapt import LayoutAdapter
 from . import log_codes as C
+from .player_list_vision import PLAYER_LIST_MARKER_KEYS, marker_pixels, marker_template
 from .run_log import log, log_debug
 from .scene import classify_scene
+from .speed_mode_vision import detect_speed_mode, speed_mode_scan_bounds
 
 # 同一识别周期内复用整窗帧：主循环、特殊动作线程、女条监测会叠在一起读画面。
 FRAME_MAX_AGE_SEC = 0.03
@@ -69,6 +72,57 @@ _BAR_SLOT_CALIB_KEY = {
 }
 
 
+def resolve_custom_template_path(layout, config, name, width=None, height=None, *, use_layout=True):
+    if use_layout:
+        layout_path = layout.template_path(name, width, height)
+        if layout_path:
+            return layout_path
+    custom_name = config.get("custom_templates", {}).get(name)
+    if custom_name:
+        # 兼容仅记录文件名的旧配置。
+        for path in (PROJECT_ROOT / custom_name, TEMPLATES_DIR / Path(custom_name).name):
+            if path.exists():
+                return str(path)
+    return None
+
+
+def resolve_template_path(layout, config, name, width=None, height=None):
+    custom = resolve_custom_template_path(layout, config, name, width, height)
+    if custom:
+        return custom
+    default_path = TEMPLATES_DIR / f"{name}.png"
+    return str(default_path if default_path.exists() else PROJECT_ROOT / f"{name}.png")
+
+
+def resize_masked_template(image, mask, size):
+    """缩放图像与掩膜；只保留未混入轮廓外像素的插值结果。"""
+    scaled = cv2.resize(image, size)
+    coverage = cv2.resize(mask.astype(np.float32), size)
+    return scaled, (coverage >= 254.999).astype(np.uint8) * 255
+
+
+def load_template_pixels(path, *, player_list_marker=None):
+    """读取模板灰度与可选 alpha 掩膜；列表状态模板只提取图标前景。"""
+    image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if image is None:
+        return None
+    if player_list_marker is not None:
+        if image.ndim != 3:
+            return None
+        feature = marker_template(image, player_list_marker)
+        return (feature, None) if feature is not None else None
+    mask = None
+    if image.ndim == 3:
+        if image.shape[2] == 4:
+            alpha = image[:, :, 3]
+            if np.any(alpha != np.iinfo(alpha.dtype).max):
+                mask = (alpha == np.iinfo(alpha.dtype).max).astype(np.uint8) * 255
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    if image.dtype == np.uint16:
+        image = (image >> 8).astype(np.uint8)
+    return image, mask
+
+
 def like_pool_annulus_radii(ow, oh, rw):
     """
     赞池圆环几何（裁切区坐标，原点为外接矩形左上角）：
@@ -101,7 +155,7 @@ class VisionService:
         self.window_service = window_service
         self.layout = LayoutAdapter(window_service)
         # 模板缓存：避免高频 match 时重复磁盘读取/解码导致卡顿。
-        # 结构: {abs_path: (mtime, gray_image)}
+        # 结构: {(path, player_list_marker): (mtime, (pixels, mask))}
         self._template_cache = {}
         # 赞池动态圆心（窗口归一化 [nx, ny]）；外接框尺寸与环宽比例仍沿用标定。
         self._learned_like_pool_center_norm = None
@@ -130,23 +184,7 @@ class VisionService:
         return self.config_store.data
 
     def get_template_path(self, template_name):
-        layout_path = self.layout.template_path(template_name)
-        if layout_path:
-            return layout_path
-        custom_name = self.config.get("custom_templates", {}).get(template_name)
-        if custom_name:
-            custom_path = PROJECT_ROOT / custom_name
-            if custom_path.exists():
-                return str(custom_path)
-            # 兼容旧配置: custom_templates 仅存文件名
-            legacy_custom = TEMPLATES_DIR / Path(custom_name).name
-            if legacy_custom.exists():
-                return str(legacy_custom)
-        default_path = TEMPLATES_DIR / f"{template_name}.png"
-        if default_path.exists():
-            return str(default_path)
-        # 兜底兼容旧目录
-        return str(PROJECT_ROOT / f"{template_name}.png")
+        return resolve_template_path(self.layout, self.config, template_name)
 
     def _ordered_scales(self):
         """已标定画面优先试 1.0；命中阈值后即可返回，其余尺度只在未命中时继续。"""
@@ -169,7 +207,7 @@ class VisionService:
                 ordered.append(scale)
         return ordered
 
-    def _match_with_template(self, img_gray, template, ac, offset_x=0, offset_y=0):
+    def _match_with_template(self, img_gray, template, ac, offset_x=0, offset_y=0, *, mask=None):
         """
         对给定模板执行多尺度匹配，返回中心点和最大匹配值。
         该函数只负责“计算”，不负责模板来源和回退策略。
@@ -180,11 +218,27 @@ class VisionService:
 
         for scale in self._ordered_scales():
             x, y = template.shape[0:2]
-            scaled = cv2.resize(template, (max(1, round(y * scale)), max(1, round(x * scale))))
-            if scaled.shape[0] > img_gray.shape[0] or scaled.shape[1] > img_gray.shape[1]:
+            size = max(1, round(y * scale)), max(1, round(x * scale))
+            if size[1] > img_gray.shape[0] or size[0] > img_gray.shape[1]:
                 continue
-            res = cv2.matchTemplate(img_gray, scaled, cv2.TM_CCOEFF_NORMED)
-            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            if mask is None:
+                scaled = cv2.resize(template, size)
+                if cv2.meanStdDev(scaled)[1][0, 0] < 1:
+                    # 纯灰空槽等无纹理模板不能用相关系数定位；OpenCV 会把平坦模板报为满分。
+                    continue
+                res = cv2.matchTemplate(img_gray, scaled, cv2.TM_CCOEFF_NORMED)
+                _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            else:
+                scaled, scaled_mask = resize_masked_template(template, mask, size)
+                if cv2.meanStdDev(scaled, mask=scaled_mask)[1][0, 0] < 1:
+                    continue
+                res = cv2.matchTemplate(img_gray, scaled, cv2.TM_CCOEFF_NORMED, mask=scaled_mask)
+                # 平坦图块的方差为零，OpenCV 的掩膜匹配可产生 NaN 或无穷大。
+                valid = cv2.inRange(res, -1.001, 1.001)
+                if not cv2.countNonZero(valid):
+                    continue
+                _, max_val, _, max_loc = cv2.minMaxLoc(res, mask=valid)
+                max_val = min(1.0, max_val)
             if max_val > best_val:
                 w, h = scaled.shape[::-1]
                 best_val = max_val
@@ -197,9 +251,9 @@ class VisionService:
             return None, best_val
         return best_center, best_val
 
-    def _load_template_gray_cached(self, template_path):
+    def _load_template_cached(self, template_path, *, player_list_marker=None):
         """
-        按文件修改时间缓存模板灰度图：
+        按文件修改时间和识别用途缓存模板像素：
         - 路径未命中：首次读取并缓存
         - 文件被重新标定覆盖后：mtime 变化，自动失效重载
         这样可以在不牺牲“热更新模板”的前提下，显著减少 IO 与解码开销。
@@ -209,15 +263,16 @@ class VisionService:
             return None
 
         mtime = p.stat().st_mtime
-        cached = self._template_cache.get(str(p))
+        cache_key = (str(p), player_list_marker)
+        cached = self._template_cache.get(cache_key)
         if cached and cached[0] == mtime:
             return cached[1]
 
-        img = cv2.imread(str(p), 0)
-        if img is None:
+        pixels = load_template_pixels(p, player_list_marker=player_list_marker)
+        if pixels is None:
             return None
-        self._template_cache[str(p)] = (mtime, img)
-        return img
+        self._template_cache[cache_key] = (mtime, pixels)
+        return pixels
 
     def _grab_window_frame(self, max_age_sec=None, force=False):
         """
@@ -295,9 +350,14 @@ class VisionService:
             frame[2] if frame is not None else self.window_service.get_window_region()
         )
         template_path = self.get_template_path(template_name)
-        template = self._load_template_gray_cached(template_path)
-        if template is None:
+        list_marker = template_name in PLAYER_LIST_MARKER_KEYS
+        pixels = (
+            self._load_template_cached(template_path, player_list_marker=template_name)
+            if list_marker else self._load_template_cached(template_path)
+        )
+        if pixels is None:
             raise FileNotFoundError(f"模板不存在：{template_name}")
+        template, mask = pixels
 
         if ac is None:
             ac = self.config.get("template_thresholds", {}).get(
@@ -332,14 +392,21 @@ class VisionService:
             sy2 = min(height, y2 + margin)
             if sx2 > sx1 and sy2 > sy1:
                 cached = frame if frame is not None else self._peek_cached_frame()
-                if cached is not None:
+                if list_marker:
+                    local_bgr = cached[0][sy1:sy2, sx1:sx2] if cached is not None else (
+                        self._grab_window_rect_bgr(sx1, sy1, sx2, sy2)
+                    )
+                    if local_bgr is None or local_bgr.size == 0:
+                        return None
+                    local_gray = marker_pixels(local_bgr, template_name)
+                elif cached is not None:
                     local_gray = cached[1][sy1:sy2, sx1:sx2]
                 else:
                     local_bgr = self._grab_window_rect_bgr(sx1, sy1, sx2, sy2)
                     if local_bgr is None:
                         return None
                     local_gray = cv2.cvtColor(local_bgr, cv2.COLOR_BGR2GRAY)
-                best_center, best_val = self._match_with_template(local_gray, template, ac, sx1, sy1)
+                best_center, best_val = self._match_with_template(local_gray, template, ac, sx1, sy1, mask=mask)
                 if best_center is not None:
                     if self.runtime_state.debug:
                         log_debug(True, C.TM001, tpl=template_name, phase="p1", val=best_val, at=best_center)
@@ -347,17 +414,18 @@ class VisionService:
 
                 # 区域模式下仍保留“默认模板兜底”，但同样限定在局部截图内，不回退全屏。
                 custom_map = self.config.get("custom_templates", {})
-                if template_name in custom_map:
+                if not list_marker and template_name in custom_map:
                     default_template_path = TEMPLATES_DIR / f"{template_name}.png"
                     if default_template_path.exists():
-                        fallback_template = self._load_template_gray_cached(str(default_template_path))
-                        if fallback_template is not None:
+                        fallback = self._load_template_cached(str(default_template_path))
+                        if fallback is not None:
                             fallback_center, fallback_val = self._match_with_template(
                                 local_gray,
-                                fallback_template,
+                                fallback[0],
                                 max(0.72, ac * 0.9),
                                 sx1,
                                 sy1,
+                                mask=fallback[1],
                             )
                             if fallback_center is not None:
                                 if self.runtime_state.debug:
@@ -368,9 +436,11 @@ class VisionService:
                     log_debug(True, C.TM001, tpl=template_name, phase="reg_fail", val=best_val)
                 return None
 
+        if list_marker:
+            return None  # 离开标定位置的心形和箭头不足以证明列表状态。
         # 未标定区域时，才回退到全窗口匹配（兼容首次使用）。
         _bgr, img_gray, _region = frame if frame is not None else self._grab_window_frame()
-        global_center, global_val = self._match_with_template(img_gray, template, max(0.75, ac * 0.95), 0, 0)
+        global_center, global_val = self._match_with_template(img_gray, template, max(0.75, ac * 0.95), mask=mask)
         if global_center is not None:
             if self.runtime_state.debug:
                 log_debug(True, C.TM001, tpl=template_name, phase="global", val=global_val, at=global_center)
@@ -381,14 +451,13 @@ class VisionService:
         if template_name in custom_map:
             default_template_path = TEMPLATES_DIR / f"{template_name}.png"
             if default_template_path.exists():
-                fallback_template = self._load_template_gray_cached(str(default_template_path))
-                if fallback_template is not None:
+                fallback = self._load_template_cached(str(default_template_path))
+                if fallback is not None:
                     fallback_center, fallback_val = self._match_with_template(
                         img_gray,
-                        fallback_template,
+                        fallback[0],
                         max(0.72, ac * 0.9),
-                        0,
-                        0,
+                        mask=fallback[1],
                     )
                     if fallback_center is not None:
                         if self.runtime_state.debug:
@@ -402,6 +471,36 @@ class VisionService:
     def capture_screen(self, force=False):
         bgr, _gray, _region = self._grab_window_frame(force=force)
         return bgr
+
+    def observe_player_list(self):
+        """同帧读取互斥的状态标记；缺失或冲突都不能当成收起。"""
+        tab_key, open_key, closed_key = PLAYER_LIST_TEMPLATES
+        frame = self._grab_window_frame(force=True)
+        try:
+            is_open = self.match(open_key, search_margin=32, frame=frame) is not None
+            is_closed = self.match(closed_key, search_margin=32, frame=frame) is not None
+            if is_open == is_closed:
+                return None, None
+            if is_open:
+                return "open", None
+            tab = self.match(tab_key, search_margin=32, frame=frame)
+            if tab is not None:
+                return "closed", tab
+        except FileNotFoundError:
+            pass
+        return None, None
+
+    def observe_speed_mode(self, window_region, center, size):
+        """Capture a fresh patch above the hovered speed control."""
+        left, top, width, height = window_region
+        x, y = center[0] - left, center[1] - top
+        x1, y1, x2, y2 = speed_mode_scan_bounds((x, y), size, (width, height))
+        if x1 >= x2 or y1 >= y2:
+            return None
+        # A cached frame can still show the compact control or the pre-click mode.
+        bgr = self._capture.grab_bgr(left + x1, top + y1, x2 - x1, y2 - y1)
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        return detect_speed_mode(gray, (x - x1, y - y1), size)
 
     def _build_ui_blue_mask_bgr(self, bgr_img):
         """
@@ -427,13 +526,13 @@ class VisionService:
 
     def _like_pool_capture_crop(self, frame=None):
         """截取赞池标定外接矩形；返回 (crop_bgr, ox, oy, ow, oh)。"""
-        outer = self.layout.rect("like_pool")
+        _left, _top, w, h = frame[2] if frame is not None else self.window_service.get_window_region()
+        outer = self.layout.rect("like_pool", w, h)
         if outer is None:
             rects = self.config.get("calibration_rects", {})
             outer = rects.get("like_pool")
         if not isinstance(outer, (list, tuple)) or len(outer) != 4:
             return None
-        _left, _top, w, h = frame[2] if frame is not None else self.window_service.get_window_region()
         nx1, ny1, nx2, ny2 = outer
         ox1 = int(min(nx1, nx2) * w)
         oy1 = int(min(ny1, ny2) * h)
@@ -523,11 +622,17 @@ class VisionService:
                 filled += 1
         return float(filled) / float(seg)
 
-    def like_pool_blue_fill_ratio(self):
+    def _like_pool_ring_geometry(self, ow, oh, *, frame=None):
+        size = frame[2][2:] if frame is not None else self.window_service.get_window_region()[2:]
+        fitted = self.layout.like_pool_fitted_width(*size)
+        rw = fitted if fitted is not None else float(self.config.get("like_pool_ring_width_ratio", 0.14))
+        return like_pool_annulus_radii(ow, oh, rw), fitted is not None
+
+    def like_pool_blue_fill_ratio(self, *, require_visible=False):
         """
         赞池圆环充能占比（约 0~1）：
         - 外接矩形与环宽比例沿用标定；
-        - 圆心可在首次识别到红心或充能后动态学习；
+        - 精修后直接使用外接框中心；旧标定仍可用红心学习圆心；
         - 按充能格计数（默认 10 格），分隔线不影响统计。
         """
         if not bool(self.config.get("calibration_done", {}).get("like_pool", False)):
@@ -536,13 +641,15 @@ class VisionService:
         if captured is None:
             return None
         crop, ox, oy, ow, oh = captured
-        rw = float(self.config.get("like_pool_ring_width_ratio", 0.14))
-        rw = max(0.05, min(0.45, rw))
-        geo = like_pool_annulus_radii(ow, oh, rw)
+        geo, fitted = self._like_pool_ring_geometry(ow, oh)
         if geo is None:
             return None
-        _cx0, _cy0, r_out, r_in = geo
-        cx, cy = self._like_pool_resolve_center(crop, ox, oy, ow, oh, r_in)
+        cx, cy, r_out, r_in = geo
+        if not fitted:
+            cx, cy = self._like_pool_resolve_center(crop, ox, oy, ow, oh, r_in)
+        if require_visible and self._like_pool_heart_red_pixels(crop, cx, cy, r_in) < 8:
+            # 点赞反馈需要区分「空池」与「弹窗/切换画面导致赞池不可见」。
+            return None
         ratio = self._like_pool_segment_fill_ratio(crop, cx, cy, r_in, r_out)
         if self.runtime_state.debug:
             log_debug(
@@ -551,7 +658,7 @@ class VisionService:
                 kind="ratio",
                 ratio=ratio,
                 seg=LIKE_POOL_SEGMENT_COUNT,
-                learned=self._learned_like_pool_center_norm is not None,
+                learned=not fitted and self._learned_like_pool_center_norm is not None,
             )
         return ratio
 
@@ -580,6 +687,16 @@ class VisionService:
         if norm is None:
             return None
         return self.window_service.denormalize_region(norm)
+
+    def observe_game_auto_mode(self, *, force=False):
+        """Read the game toggle near the male bar, not the speed control's mode."""
+        if not self._progress_bar_calibrated("bar2"):
+            return None
+        bar = self._get_progress_bar_window_rect("bar2")
+        if bar is None or bar[2] <= bar[0] or bar[3] <= bar[1]:
+            return None
+        crop = self.crop_window_bgr(*auto_mode_search_rect(bar), force=force)
+        return detect_auto_mode(crop, bar[2] - bar[0])
 
     def _build_blue_mask_bgr(self, bgr_img):
         """敏感进度条：蓝色填充掩膜（略放宽 HSV，覆盖抗锯齿与浅青边）。"""
@@ -617,9 +734,8 @@ class VisionService:
             return 0.0
         return self._bar_fill_score(clean)
 
-    def _crop_progress_bar_from_image(self, image, bar_slot):
-        """从整窗 BGR 图裁切进度条；返回 (crop, origin_x, origin_y)。"""
-        rect = self._get_progress_bar_window_rect(bar_slot)
+    def _crop_progress_bar_from_image(self, image, rect, *, origin=(0, 0)):
+        """从整窗图或窗口内的局部截图裁切；返回条带及其窗口内坐标。"""
         if rect is None:
             return None, 0, 0
         x1, y1, x2, y2 = rect
@@ -628,11 +744,12 @@ class VisionService:
         if image is None or image.size == 0:
             return None, x1, y1
         ih, iw = image.shape[:2]
-        cx1, cy1 = max(0, x1), max(0, y1)
-        cx2, cy2 = min(iw, x2), min(ih, y2)
+        ox, oy = origin
+        cx1, cy1 = max(0, x1 - ox), max(0, y1 - oy)
+        cx2, cy2 = min(iw, x2 - ox), min(ih, y2 - oy)
         if cy2 <= cy1 or cx2 <= cx1:
-            return None, cx1, cy1
-        return image[cy1:cy2, cx1:cx2], cx1, cy1
+            return None, cx1 + ox, cy1 + oy
+        return image[cy1:cy2, cx1:cx2], cx1 + ox, cy1 + oy
 
     def _capture_progress_bar_bgr(self, bar_slot):
         """直接截取游戏窗口内的进度条区域。"""
@@ -668,13 +785,15 @@ class VisionService:
         return score
 
     def detect_bars(self, image=None):
-        """估计女(bar1)、男(bar2)红色填充进度。未给整窗图时只抓两条标定区域。"""
-        if image is None:
-            crop1, ox1, oy1 = self._capture_progress_bar_bgr("bar1")
-            crop2, ox2, oy2 = self._capture_progress_bar_bgr("bar2")
-        else:
-            crop1, ox1, oy1 = self._crop_progress_bar_from_image(image, "bar1")
-            crop2, ox2, oy2 = self._crop_progress_bar_from_image(image, "bar2")
+        """用同一帧估计女、男条读数；无整窗图时只截取能覆盖两条的区域。"""
+        female = self._get_progress_bar_window_rect("bar1")
+        male = self._get_progress_bar_window_rect("bar2")
+        origin = (0, 0)
+        if image is None and all(r is not None and r[2] > r[0] and r[3] > r[1] for r in (female, male)):
+            origin = (min(female[0], male[0]), min(female[1], male[1]))
+            image = self.crop_window_bgr(*origin, max(female[2], male[2]), max(female[3], male[3]))
+        crop1, ox1, oy1 = self._crop_progress_bar_from_image(image, female, origin=origin)
+        crop2, ox2, oy2 = self._crop_progress_bar_from_image(image, male, origin=origin)
         if crop1 is None or crop1.size == 0 or crop2 is None or crop2.size == 0:
             if self._progress_diag_due("fm_empty"):
                 log(C.PB005, slot="fm", reason="empty", fy=oy1, my=oy2)
@@ -778,13 +897,10 @@ class VisionService:
         if captured is None:
             return False
         crop, _ox, _oy, ow, oh = captured
-        rw = float(self.config.get("like_pool_ring_width_ratio", 0.14))
-        rw = max(0.05, min(0.45, rw))
-        geo = like_pool_annulus_radii(ow, oh, rw)
+        geo, fitted = self._like_pool_ring_geometry(ow, oh, frame=frame)
         if geo is None:
             return False
-        _cx0, _cy0, r_out, r_in = geo
-        cx, cy = float(ow) * 0.5, float(oh) * 0.5
+        cx, cy, r_out, r_in = geo
         heart_px = self._like_pool_heart_red_pixels(crop, cx, cy, r_in)
         has_heart = heart_px >= HOME_PAGE_LIKE_POOL_HEART_MIN_PIXELS
 
@@ -799,7 +915,13 @@ class VisionService:
             return False
         ring_std = float(np.std(ring_bgr))
         ring_mean = float(np.mean(ring_bgr))
-        has_ring = ring_std >= HOME_PAGE_LIKE_POOL_RING_STD_MIN and ring_mean >= HOME_PAGE_LIKE_POOL_RING_MEAN_MIN
+        has_ring = ring_mean >= HOME_PAGE_LIKE_POOL_RING_MEAN_MIN and ring_std >= HOME_PAGE_LIKE_POOL_RING_STD_MIN
+        if fitted and not has_ring:
+            # 精修特意把装饰亮边排除在充能带外。空环内部比较均匀，取槽边附近作可见性佐证。
+            gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            near = (dist2 > (r_in * 0.84) ** 2) & (dist2 <= (r_in * 0.93) ** 2)
+            if np.any(near):
+                has_ring = float(np.median(gray[ring])) - float(np.median(gray[near])) >= 7
 
         blue = self._build_ui_blue_mask_bgr(crop)
         blue_ratio = 0.0

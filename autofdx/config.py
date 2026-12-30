@@ -13,7 +13,7 @@ TEMPLATES_DIR = ASSETS_DIR / "templates"
 # 版本与在线更新（悬浮窗「检查更新」；自动替换依赖 tools/apply_update.py）
 # 发布新 tag 时请同步修改 APP_VERSION。
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.0.0-beta.5"
+APP_VERSION = "1.0.0-beta.6"
 UPDATE_CHECK_GITHUB_REPO = "tronvorw/autoFDX"
 # 当 api.github.com 因「共享出口 IP」匿名限流时，从下列地址拉取清单（与发版 tag 同步维护）。
 UPDATE_MANIFEST_FILENAME = "version_manifest.json"
@@ -23,6 +23,7 @@ UPDATE_MANIFEST_OVERRIDE_URL = ""
 
 EXPERIMENT_RESET_TEMPLATE = "experiment_reset_button"
 SCENE_MARKER_KEYS = frozenset((EXPERIMENT_RESET_TEMPLATE, "game_pause_menu", "game_settings"))
+PLAYER_LIST_TEMPLATES = ("player_list_tab", "player_list_open", "player_list_closed")
 
 CALIBRATION_ITEMS = [
     ("start", "开始按钮"),
@@ -32,6 +33,9 @@ CALIBRATION_ITEMS = [
     (EXPERIMENT_RESET_TEMPLATE, "实验重置按钮"),
     ("game_pause_menu", "游戏暂停菜单"),
     ("game_settings", "游戏设置页"),
+    ("player_list_tab", "玩家列表标签"),
+    ("player_list_open", "玩家列表展开标志"),
+    ("player_list_closed", "玩家列表收起标志"),
     ("experiment_selected_flag", "实验选定标志"),
     ("recover_stamina_button", "恢复体力按钮"),
     # 自动补充体力专用：框1=体力不足时的图标；框2=独立「补充体力」按钮（勿与主流程「恢复体力按钮」混用）。
@@ -81,6 +85,10 @@ def build_default_config():
             "stamina_supplement_button": 0.95,
             "sensitive_progress_bar": 0.95,
             "special_action_button": 0.95,
+            # 竖排字缩小时易受像素取整影响；标签只有在收起标志已独立命中时才参与点击定位。
+            "player_list_tab": 0.78,
+            "player_list_open": 0.84,
+            "player_list_closed": 0.90,
             # 身体部位条：辅助识别及预览；选卡以实验选定标志确认为准。
             "body_part_switch": 0.95,
         },
@@ -111,9 +119,9 @@ def build_default_config():
         "like_points": [],
         # 赞池：外接归一化矩形；外圆为矩形内接圆，环宽沿径向 ≈ 比例 × min(宽,高)（圆环区域 = 两圆之间）。
         "like_pool_ring_width_ratio": 0.14,
-        # 圆环充能格占比 ≥ 该阈值视为「赞池满」（分段计数+动态圆心，建议 85%~95%，默认 90%）。
-        # 主模式：成功点击再来一次后检测一次；单高潮：主循环约每 5 秒检测。
-        "like_pool_blue_full_threshold": 0.90,
+        # 圆环充能格占比 ≥ 该阈值视为「赞池满」（按 10 格计数，默认 80%）。
+        # 点「开始」前检测；主模式在「再来一次」后也检测，单高潮仍保留约 5 秒轮询。
+        "like_pool_blue_full_threshold": 0.80,
         # 实验切换网格（3x4，共 12 点）：
         # - experiment_points: 按“从左到右、从上到下”顺序存储 12 个点（归一化坐标）。
         # - current_experiment: 当前实验索引，采用 [行, 列]（1-based）表示。
@@ -180,6 +188,9 @@ def build_default_config():
             EXPERIMENT_RESET_TEMPLATE: [0.84, 0.076, 0.87, 0.12],
             "game_pause_menu": [0.33, 0.53, 0.44, 0.605],
             "game_settings": [0.38, 0.175, 0.62, 0.208],
+            "player_list_tab": [0.001, 0.16, 0.015, 0.26],
+            "player_list_open": [0.23, 0.044, 0.25, 0.062],
+            "player_list_closed": [0.11, 0.044, 0.14, 0.062],
             # 实验选定标志：和开始按钮同类，保存模板图与匹配区域。
             "experiment_selected_flag": [0.03, 0.02, 0.10, 0.12],
             # 恢复体力按钮：模板匹配项，保存模板图与匹配区域。
@@ -286,6 +297,9 @@ class ConfigStore:
         if "stamina_display" in th:
             th.setdefault("stamina_insufficient_icon", th.pop("stamina_display"))
         th.setdefault("body_part_switch", 0.95)
+        # 旧默认针对矩形灰度图；小箭头改用颜色前景后，缩放会损失少量边缘像素。
+        if th.get("player_list_open") == 0.90:
+            th["player_list_open"] = defaults["template_thresholds"]["player_list_open"]
 
         for key, _ in CALIBRATION_ITEMS:
             self.data["calibration_done"].setdefault(key, False)
@@ -305,7 +319,7 @@ class ConfigStore:
         # 实验分类（六边形网格）标定已移除。
         self.data["calibration_done"].pop("experiment_hex_switch", None)
         self.data["calibration_rects"].pop("experiment_hex_switch", None)
-        # 清理已废弃点赞重复配置：点赞流程已改为固定节奏，不再使用该字段。
+        # 点赞次数随赞池消耗决定，清理旧版固定重复次数配置。
         self.data.pop("like_click_repeat", None)
         # 点赞开关与“下一次立即点赞”标记补默认值。
         self.data.setdefault("like_enabled", True)
@@ -378,13 +392,7 @@ class ConfigStore:
         self.data.setdefault("deploy_move_poll_interval_sec", 0.08)
         self.data.setdefault("deploy_move_speed_multiplier", 2.0)
         self.data.setdefault("like_pool_ring_width_ratio", 0.14)
-        self.data.setdefault("like_pool_blue_full_threshold", 0.90)
-        # 旧版默认 80% 在分段计数+圆心学习下偏易误触，自动抬升到 90%。
-        try:
-            if abs(float(self.data.get("like_pool_blue_full_threshold", 0.90)) - 0.80) < 1e-6:
-                self.data["like_pool_blue_full_threshold"] = 0.90
-        except Exception:
-            self.data["like_pool_blue_full_threshold"] = 0.90
+        self.data.setdefault("like_pool_blue_full_threshold", 0.80)
         # 实验切换：补齐当前实验索引与 12 点网格数据。
         self.data.setdefault("current_experiment", [1, 1])
         self.data.setdefault("experiment_points", [])

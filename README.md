@@ -46,6 +46,8 @@ pip install -r tools/requirements.txt
 python fallen_doll.py
 ```
 
+如需保留 Windows 终端查看实时日志，可加上 `--show-console`；从悬浮窗点「重启」也会打开日志控制台。
+
 ### 3.2 双击 `.py` 启动（已支持）
 
 - 已实现 Windows 下启动自动隐藏 CMD 控制台窗口；
