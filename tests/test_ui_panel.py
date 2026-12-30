@@ -7,6 +7,7 @@ from autofdx.config import CALIBRATION_ITEMS, build_default_config
 from autofdx.state import RuntimeState
 from autofdx.ui_panel import CALIBRATION_GROUPS, ControlPanel
 from autofdx.ui_theme import install_theme
+from autofdx import win_window
 
 
 class PanelTests(unittest.TestCase):
@@ -85,6 +86,18 @@ class PanelTests(unittest.TestCase):
             root.update_idletasks()
             self.assertTrue(state.manual_pause)
             self.assertEqual(view.flow_label.cget("text"), "等待开始")
+            if win_window._user32 is not None:
+                # Explorer needs APPWINDOW, not TOOLWINDOW, on the outer HWND.
+                for pinned in (True, False, True):
+                    self.assertEqual(bool(root.attributes("-topmost")), pinned)
+                    self.assertTrue(root.overrideredirect())
+                    hwnd = win_window.top_level_handle(root)
+                    style = win_window._user32.GetWindowLongW(hwnd, win_window.GWL_EXSTYLE)
+                    self.assertTrue(style & win_window.WS_EX_APPWINDOW)
+                    self.assertFalse(style & win_window.WS_EX_TOOLWINDOW)
+                    self.assertEqual(view.pin_button.cget("text") == "置顶中", pinned)
+                    view.pin_button.invoke()
+                    root.update()
             home_height = root.winfo_height()
             view.calibration_button.invoke()
             root.update_idletasks()

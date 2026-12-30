@@ -30,13 +30,13 @@ from .self_update import spawn_post_exit_apply
 from .ui_panel import CALIBRATION_GROUPS, CALIBRATION_LABELS, ControlPanel
 from .ui_theme import (
     BG_APP, BG_CARD, BG_SUBCARD, FG_MAIN, FG_MUTED,
-    button, install_theme, label,
+    button, install_icon, install_theme, label,
 )
 from .update_check import fetch_latest_update_candidate
 from .update_check import github_tree_url_for_tag
 from .update_check import is_remote_newer
 from .vision_service import like_pool_annulus_radii, sample_hsv_profile
-from .win_window import focus_console, set_overlay_z_order
+from .win_window import focus_console, identify_console_app, set_overlay_z_order, show_in_taskbar
 
 def _draw_like_pool_annulus_on_canvas(canvas, x1, y1, x2, y2, rw, outer_color="#00ff88", inner_color="#c084fc"):
     """
@@ -1250,6 +1250,7 @@ class AllCalibrationOverlay:
 
 def launch_floating_window(config_store, state, window_service, replay_scroll=None):
     """Run the floating console on the Tk thread."""
+    identify_console_app()
     root = tk.Tk()
     root.title("autoFDX 悬浮控制台")
     root.withdraw()
@@ -1272,6 +1273,7 @@ def launch_floating_window(config_store, state, window_service, replay_scroll=No
     root.overrideredirect(True)
     root.attributes("-topmost", True)
     root.configure(bg=BG_APP)
+    install_icon(root)
     install_theme(root)
 
     like_enabled_var = tk.BooleanVar(value=bool(config_store.data.get("like_enabled", True)))
@@ -1976,6 +1978,9 @@ def launch_floating_window(config_store, state, window_service, replay_scroll=No
     root.bind("<Escape>", on_escape)
     root.protocol("WM_DELETE_WINDOW", on_exit)
     root.deiconify()
+    root.update_idletasks()
+    if not show_in_taskbar(root):
+        logging.warning("Could not register the floating console with the Windows taskbar")
     root.lift()
     apply_overlay_mode(force=True)
 

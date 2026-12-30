@@ -4,8 +4,15 @@ import ctypes
 import sys
 from ctypes import wintypes
 
+GWL_EXSTYLE = -20
+WS_EX_APPWINDOW = 0x00040000
+WS_EX_TOOLWINDOW = 0x00000080
+
 if sys.platform == "win32":
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    _shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = (wintypes.LPCWSTR,)
+    _shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
     _user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
     _user32.GetAncestor.restype = wintypes.HWND
     _user32.GetForegroundWindow.restype = wintypes.HWND
@@ -20,8 +27,23 @@ if sys.platform == "win32":
     _user32.SetCursorPos.restype = wintypes.BOOL
     _user32.GetCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
     _user32.GetCursorPos.restype = wintypes.BOOL
+    _user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+    _user32.GetWindowLongW.restype = wintypes.LONG
+    _user32.SetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int, wintypes.LONG)
+    _user32.SetWindowLongW.restype = wintypes.LONG
+    _user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+    _user32.IsWindowVisible.restype = wintypes.BOOL
+    _user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+    _user32.ShowWindow.restype = wintypes.BOOL
 else:
     _user32 = None
+    _shell32 = None
+
+
+def identify_console_app():
+    if _shell32 is not None:
+        # Use our own taskbar group rather than grouping with other Python windows.
+        _shell32.SetCurrentProcessExplicitAppUserModelID("autoFDX.Desktop.ControlPanel")
 
 
 def top_level_handle(window):
@@ -39,6 +61,32 @@ def activate_window(handle):
     if foreground_window() != handle:
         _user32.SetForegroundWindow(handle)
     return foreground_window() == handle
+
+
+def show_in_taskbar(window):
+    """Make the undecorated Tk wrapper a taskbar/Alt+Tab window on Windows."""
+    if _user32 is None:
+        return False
+    hwnd = top_level_handle(window)
+    style = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    visible_style = (style | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW
+    if visible_style == style:
+        return True
+
+    # Explorer re-evaluates taskbar eligibility when a changed window is shown again.
+    visible = _user32.IsWindowVisible(hwnd)
+    if visible:
+        _user32.ShowWindow(hwnd, 0)  # SW_HIDE
+    try:
+        ctypes.set_last_error(0)
+        old_style = _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, visible_style)
+        if not old_style and ctypes.get_last_error():
+            return False
+        # SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE
+        return bool(_user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x37))
+    finally:
+        if visible:
+            _user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
 
 
 def set_overlay_z_order(window, topmost):

@@ -20,6 +20,25 @@ BTN_DANGER = "#713b46"
 FONT = "Microsoft YaHei UI"
 
 
+def install_icon(root):
+    icons = []
+    for size in (32, 16):
+        image = tk.PhotoImage(master=root, width=size, height=size)
+        image.put(BG_APP, to=(0, 0, size, size))
+        center = (size - 1) / 2
+        pixels = []
+        for y in range(size):
+            row = []
+            for x in range(size):
+                distance = abs(x - center) + abs(y - center)
+                ring = size * 0.26 <= distance <= size * 0.38
+                row.append(ACCENT if ring or distance <= size * 0.10 else BG_APP)
+            pixels.append("{" + " ".join(row) + "}")
+        image.put(" ".join(pixels))
+        icons.append(image)
+    root.iconphoto(True, *icons)
+
+
 def install_theme(root):
     style = ttk.Style(root)
     style.theme_use("clam")
