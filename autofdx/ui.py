@@ -19,6 +19,10 @@ from .config import CALIBRATION_ITEMS
 from .config import PROJECT_ROOT
 from .config import UPDATE_CHECK_GITHUB_REPO
 from . import log_codes as C
+from .reference_layout import REFERENCE_PULL_DISTANCE_DOWN
+from .reference_layout import layout_adapt_note
+from .reference_layout import norm_rect_to_pixels
+from .reference_layout import reference_rect_for
 from .run_log import log
 from .self_update import prepare_tag_source_folder
 from .self_update import spawn_post_exit_apply
@@ -85,6 +89,8 @@ class CalibrationOverlay:
         self.edge_threshold = 12
         # 女/男进度条：与「敏感进度条」同宽同高、横坐标对齐，仅允许整体上下平移；见 open_for_item / clamp。
         self._bar_lock = None
+        # 本次打开是否用参考布局预放了框（未写入配置，确认保存后才落盘）。
+        self._placed_from_reference = False
 
     @property
     def config(self):
@@ -234,15 +240,24 @@ class CalibrationOverlay:
         self.ring_width_var = None
         # 女/男条锁定状态在下方按敏感进度条结果设置；未进入锁定时必须为 None。
         self._bar_lock = None
+        self._placed_from_reference = False
 
         left, top, width, height = self.window_service.get_window_region()
         self.game_left, self.game_top, self.game_width, self.game_height = left, top, width, height
-        r = self.config["calibration_rects"].get(item_key, [0.4, 0.4, 0.5, 0.5])
-        self.rect = [int(r[0] * width), int(r[1] * height), int(r[2] * width), int(r[3] * height)]
-        # 未完成标定时，统一以屏幕中心作为默认框位置，避免默认框在边缘不可见。
         done_map = self.config.get("calibration_done", {})
-        if not bool(done_map.get(item_key, False)):
-            self.rect = self._build_center_rect_by_item(width, height)
+        item_done = bool(done_map.get(item_key, False))
+        if item_done:
+            r = self.config["calibration_rects"].get(item_key, [0.4, 0.4, 0.5, 0.5])
+            self.rect = [int(r[0] * width), int(r[1] * height), int(r[2] * width), int(r[3] * height)]
+        else:
+            # 未标定：优先把作者参考布局适配到当前窗口，用户确认后再保存坐标与截图。
+            # 没有参考数据的项仍放在窗口中心，避免框落在看不见的边缘。
+            adapted = reference_rect_for(item_key, width, height)
+            if adapted is not None:
+                self.rect = norm_rect_to_pixels(adapted, width, height)
+                self._placed_from_reference = True
+            else:
+                self.rect = self._build_center_rect_by_item(width, height)
         if self._is_point_mode_item():
             # 点赞点位标定改为“单圆点模式”：
             # 兼容历史矩形数据，默认取矩形中心作为初始圆点位置。
@@ -251,21 +266,27 @@ class CalibrationOverlay:
             self.point = [cx, cy]
             self.rect = [cx - 1, cy - 1, cx + 1, cy + 1]
             if self._is_pull_new_experiment_scroll_item():
-                # 优先读取历史动作点位，便于重复微调。
                 action = self.config.get("pull_new_experiment_scroll_action", {})
-                ax = action.get("x")
-                ay = action.get("y")
-                if isinstance(ax, (int, float)) and isinstance(ay, (int, float)):
-                    self.point = [int(ax * width), int(ay * height)]
-                    self.rect = [self.point[0] - 1, self.point[1] - 1, self.point[0] + 1, self.point[1] + 1]
-                # 读取“向下滚动距离”，供用户直接输入编辑。
-                # 若用户尚未配置（<=0），则基于“实验卡片3x4点位”的三行纵向距离估算默认值。
+                # 只有已经标定过才回读历史点。未标定时配置里的 (0.5, 0.5) 是占位值，
+                # 不能盖掉刚刚适配好的参考点。
+                if item_done:
+                    ax = action.get("x")
+                    ay = action.get("y")
+                    if isinstance(ax, (int, float)) and isinstance(ay, (int, float)):
+                        self.point = [int(ax * width), int(ay * height)]
+                        self.rect = [self.point[0] - 1, self.point[1] - 1, self.point[0] + 1, self.point[1] + 1]
                 raw_dist = action.get("distance_down", action.get("distance", 0))
                 try:
                     dist = max(0.0, float(raw_dist))
                 except Exception:
                     dist = 0.0
-                if dist <= 0:
+                if item_done:
+                    # 已保存过则沿用手填值；缺失时再用实验卡片行距估算。
+                    if dist <= 0:
+                        dist = float(self._estimate_pull_scroll_distance_from_experiment_points(height))
+                elif self._placed_from_reference:
+                    dist = float(REFERENCE_PULL_DISTANCE_DOWN)
+                elif dist <= 0:
                     dist = float(self._estimate_pull_scroll_distance_from_experiment_points(height))
                 dist_text = f"{dist:.2f}".rstrip("0").rstrip(".")
                 self.scroll_distance_var = tk.StringVar(value=dist_text)
@@ -278,6 +299,7 @@ class CalibrationOverlay:
                 py = [int(p[1] * height) for p in exp_points if isinstance(p, list) and len(p) == 2]
                 if len(px) == 12 and len(py) == 12:
                     self.rect = [min(px), min(py), max(px), max(py)]
+                    self._placed_from_reference = False
         elif self._is_body_part_item():
             # 身体部位模式读取历史 7 点，便于二次标定时直接微调。
             part_points = self.config.get("body_part_points", [])
@@ -286,6 +308,7 @@ class CalibrationOverlay:
                 py = [int(p[1] * height) for p in part_points if isinstance(p, list) and len(p) == 2]
                 if len(px) == 7 and len(py) == 7:
                     self.rect = [min(px), min(py), max(px), max(py)]
+                    self._placed_from_reference = False
         elif item_key in ("bar_female", "bar_male"):
             # 与「敏感进度条」完全同宽、同高、左右对齐；仅保留纵向位置由用户调整（整体上下平移）。
             # 游戏布局自上而下：敏感(蓝) → 女(红) → 男(红)。首次打开时默认纵向错开，减少框到蓝条或与另一条重叠。
@@ -330,6 +353,8 @@ class CalibrationOverlay:
                         ny2 = ny1 + bar_h
                         self.rect = [sx1, ny1, sx2, ny2]
                     self._bar_lock = {"x1": sx1, "x2": sx2, "h": bar_h}
+                    # 宽高已跟敏感条对齐，不再宣称这是参考布局原框。
+                    self._placed_from_reference = False
 
         self.win = tk.Toplevel(self.root)
         self.win.title(f"标定: {item_label}")
@@ -404,6 +429,8 @@ class CalibrationOverlay:
             tip_text = "左键拖动整框上下平移（宽/高/横坐标与敏感进度条一致）"
         else:
             tip_text = "左键拖动/缩放"
+        if self._placed_from_reference:
+            tip_text = f"{tip_text}。{layout_adapt_note(width, height)}"
         tk.Label(panel, text=f"正在标定：{item_label}（{tip_text}）", fg=FG_MAIN, bg=BG_SUBCARD).pack(
             side="left", padx=6
         )
