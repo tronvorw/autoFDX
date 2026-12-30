@@ -1,13 +1,17 @@
 from pathlib import Path
 from time import monotonic
+import threading
 
 import cv2
 import numpy as np
-import pyautogui
 
+from .capture import shared_capture
 from .config import PROJECT_ROOT, TEMPLATES_DIR
 from . import log_codes as C
 from .run_log import log, log_debug
+
+# 同一识别周期内复用整窗帧：主循环、特殊动作线程、女条监测会叠在一起读画面。
+FRAME_MAX_AGE_SEC = 0.03
 
 # 赞池：环形分为若干充能格，用「有蓝的格数/总格数」统计，分隔线不计入填充。
 LIKE_POOL_SEGMENT_COUNT = 10
@@ -96,6 +100,12 @@ class VisionService:
         # 赞池动态圆心（窗口归一化 [nx, ny]）；外接框尺寸与环宽比例仍沿用标定。
         self._learned_like_pool_center_norm = None
         self._last_progress_diag_log_ts = {}
+        self._capture = shared_capture()
+        self._frame_lock = threading.Lock()
+        self._frame_bgr = None
+        self._frame_gray = None
+        self._frame_region = None
+        self._frame_ts = 0.0
 
     def reset_learned_progress_bar_regions(self):
         """切换实验或重新部署后清空赞池动态圆心（进度条始终用标定框）。"""
@@ -129,6 +139,25 @@ class VisionService:
         # 兜底兼容旧目录
         return str(PROJECT_ROOT / f"{template_name}.png")
 
+    def _ordered_scales(self):
+        """已标定画面优先试 1.0；命中阈值后即可返回，其余尺度只在未命中时继续。"""
+        raw = self.config.get("template_match", {}).get("scales", [1.0])
+        scales = []
+        for item in raw:
+            try:
+                scales.append(float(item))
+            except Exception:
+                continue
+        if not scales:
+            return [1.0]
+        ordered = []
+        if any(abs(scale - 1.0) < 1e-6 for scale in scales):
+            ordered.append(1.0)
+        for scale in scales:
+            if abs(scale - 1.0) >= 1e-6:
+                ordered.append(scale)
+        return ordered
+
     def _match_with_template(self, img_gray, template, ac, offset_x=0, offset_y=0):
         """
         对给定模板执行多尺度匹配，返回中心点和最大匹配值。
@@ -138,7 +167,7 @@ class VisionService:
         best_center = None
         left, top, _, _ = self.window_service.get_window_region()
 
-        for scale in self.config.get("template_match", {}).get("scales", [1.0]):
+        for scale in self._ordered_scales():
             x, y = template.shape[0:2]
             scaled = cv2.resize(template, (max(1, int(y * scale)), max(1, int(x * scale))))
             if scaled.shape[0] > img_gray.shape[0] or scaled.shape[1] > img_gray.shape[1]:
@@ -149,6 +178,9 @@ class VisionService:
                 w, h = scaled.shape[::-1]
                 best_val = max_val
                 best_center = (left + offset_x + max_loc[0] + w // 2, top + offset_y + max_loc[1] + h // 2)
+            # 当前尺度已过阈值：标定场景下继续扫其它尺度收益很小。
+            if best_val >= ac:
+                return best_center, best_val
 
         if best_val < ac:
             return None, best_val
@@ -176,8 +208,79 @@ class VisionService:
         self._template_cache[str(p)] = (mtime, img)
         return img
 
-    def match(self, template_name, ac=None, search_norm_rect=None, search_margin=None):
+    def _grab_window_frame(self, max_age_sec=None, force=False):
+        """
+        抓取并缓存当前游戏窗口整帧。
+        返回 (bgr, gray, (left, top, width, height))。
+        """
+        if max_age_sec is None:
+            max_age_sec = FRAME_MAX_AGE_SEC
         left, top, width, height = self.window_service.get_window_region()
+        region = (int(left), int(top), int(width), int(height))
+        now = monotonic()
+        with self._frame_lock:
+            if (
+                not force
+                and self._frame_bgr is not None
+                and self._frame_region == region
+                and (now - self._frame_ts) <= float(max_age_sec)
+            ):
+                return self._frame_bgr, self._frame_gray, region
+            bgr = self._capture.grab_bgr(*region)
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            self._frame_bgr = bgr
+            self._frame_gray = gray
+            self._frame_region = region
+            self._frame_ts = monotonic()
+            return bgr, gray, region
+
+    def _peek_cached_frame(self, max_age_sec=None):
+        """缓存仍新鲜时返回整帧，否则返回 None。不触发新截图。"""
+        if max_age_sec is None:
+            max_age_sec = FRAME_MAX_AGE_SEC
+        left, top, width, height = self.window_service.get_window_region()
+        region = (int(left), int(top), int(width), int(height))
+        now = monotonic()
+        with self._frame_lock:
+            if (
+                self._frame_bgr is not None
+                and self._frame_region == region
+                and (now - self._frame_ts) <= float(max_age_sec)
+            ):
+                return self._frame_bgr, self._frame_gray, region
+        return None
+
+    def _grab_window_rect_bgr(self, x1, y1, x2, y2):
+        """只抓窗口内一块矩形。缓存未命中时避免为小区域去截整窗。"""
+        left, top, width, height = self.window_service.get_window_region()
+        x1 = max(0, min(width, int(x1)))
+        y1 = max(0, min(height, int(y1)))
+        x2 = max(0, min(width, int(x2)))
+        y2 = max(0, min(height, int(y2)))
+        if x2 <= x1 or y2 <= y1:
+            return None
+        return self._capture.grab_bgr(left + x1, top + y1, x2 - x1, y2 - y1)
+
+    def crop_window_bgr(self, x1, y1, x2, y2, force=False):
+        """按窗口内像素矩形取图：有新鲜整帧就裁切，否则只抓这一块。"""
+        if not force:
+            cached = self._peek_cached_frame()
+            if cached is not None:
+                bgr, _gray, (_left, _top, width, height) = cached
+                x1c = max(0, min(width, int(x1)))
+                y1c = max(0, min(height, int(y1)))
+                x2c = max(0, min(width, int(x2)))
+                y2c = max(0, min(height, int(y2)))
+                if x2c <= x1c or y2c <= y1c:
+                    return None
+                crop = bgr[y1c:y2c, x1c:x2c]
+                if crop.size == 0:
+                    return None
+                return crop
+        return self._grab_window_rect_bgr(x1, y1, x2, y2)
+
+    def match(self, template_name, ac=None, search_norm_rect=None, search_margin=None):
+        _left, _top, width, height = self.window_service.get_window_region()
         template_path = self.get_template_path(template_name)
         template = self._load_template_gray_cached(template_path)
         if template is None:
@@ -211,8 +314,14 @@ class VisionService:
             sx2 = min(width, x2 + margin)
             sy2 = min(height, y2 + margin)
             if sx2 > sx1 and sy2 > sy1:
-                local_img = pyautogui.screenshot(region=(left + sx1, top + sy1, sx2 - sx1, sy2 - sy1))
-                local_gray = cv2.cvtColor(np.array(local_img), cv2.COLOR_RGB2GRAY)
+                cached = self._peek_cached_frame()
+                if cached is not None:
+                    local_gray = cached[1][sy1:sy2, sx1:sx2]
+                else:
+                    local_bgr = self._grab_window_rect_bgr(sx1, sy1, sx2, sy2)
+                    if local_bgr is None:
+                        return None
+                    local_gray = cv2.cvtColor(local_bgr, cv2.COLOR_BGR2GRAY)
                 best_center, best_val = self._match_with_template(local_gray, template, ac, sx1, sy1)
                 if best_center is not None:
                     if self.runtime_state.debug:
@@ -242,9 +351,8 @@ class VisionService:
                     log_debug(True, C.TM001, tpl=template_name, phase="reg_fail", val=best_val)
                 return None
 
-        # 未标定区域时，才回退到全窗口截图匹配（兼容首次使用）。
-        img = pyautogui.screenshot(region=(left, top, width, height))
-        img_gray = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2GRAY)
+        # 未标定区域时，才回退到全窗口匹配（兼容首次使用）。
+        _bgr, img_gray, _region = self._grab_window_frame()
         global_center, global_val = self._match_with_template(img_gray, template, max(0.75, ac * 0.95), 0, 0)
         if global_center is not None:
             if self.runtime_state.debug:
@@ -274,11 +382,9 @@ class VisionService:
             log_debug(True, C.TM001, tpl=template_name, phase="fail", val=global_val)
         return None
 
-    def capture_screen(self):
-        return cv2.cvtColor(
-            np.array(pyautogui.screenshot(region=self.window_service.get_window_region())),
-            cv2.COLOR_RGB2BGR,
-        )
+    def capture_screen(self, force=False):
+        bgr, _gray, _region = self._grab_window_frame(force=force)
+        return bgr
 
     def _build_ui_blue_mask_bgr(self, bgr_img):
         """
@@ -308,7 +414,7 @@ class VisionService:
         outer = rects.get("like_pool")
         if not isinstance(outer, (list, tuple)) or len(outer) != 4:
             return None
-        left, top, w, h = self.window_service.get_window_region()
+        _left, _top, w, h = self.window_service.get_window_region()
         nx1, ny1, nx2, ny2 = outer
         ox1 = int(min(nx1, nx2) * w)
         oy1 = int(min(ny1, ny2) * h)
@@ -320,11 +426,10 @@ class VisionService:
         if ow < 4 or oh < 4:
             return None
         try:
-            shot = pyautogui.screenshot(region=(int(left + ox1), int(top + oy1), int(ow), int(oh)))
+            crop = self.crop_window_bgr(ox1, oy1, ox2, oy2)
         except Exception:
             return None
-        crop = cv2.cvtColor(np.asarray(shot), cv2.COLOR_RGB2BGR)
-        if crop.size == 0:
+        if crop is None or crop.size == 0:
             return None
         return crop, ox1, oy1, ow, oh
 
@@ -512,9 +617,10 @@ class VisionService:
         x1, y1, x2, y2 = rect
         if x2 <= x1 or y2 <= y1:
             return None, x1, y1
-        left, top, _, _ = self.window_service.get_window_region()
-        shot = pyautogui.screenshot(region=(left + x1, top + y1, x2 - x1, y2 - y1))
-        return cv2.cvtColor(np.array(shot), cv2.COLOR_RGB2BGR), x1, y1
+        crop = self.crop_window_bgr(x1, y1, x2, y2)
+        if crop is None:
+            return None, x1, y1
+        return crop, x1, y1
 
     def get_sensitive_progress_bar_ratio(self):
         """敏感进度条蓝色填充占比；未标定返回 None。"""
@@ -536,10 +642,14 @@ class VisionService:
             log_debug(True, C.PB004, slot="sensitive", fill=score)
         return score
 
-    def detect_bars(self, image):
-        """从整窗截图裁切女(bar1)、男(bar2)标定区域，估计红色填充进度。"""
-        crop1, ox1, oy1 = self._crop_progress_bar_from_image(image, "bar1")
-        crop2, ox2, oy2 = self._crop_progress_bar_from_image(image, "bar2")
+    def detect_bars(self, image=None):
+        """估计女(bar1)、男(bar2)红色填充进度。未给整窗图时只抓两条标定区域。"""
+        if image is None:
+            crop1, ox1, oy1 = self._capture_progress_bar_bgr("bar1")
+            crop2, ox2, oy2 = self._capture_progress_bar_bgr("bar2")
+        else:
+            crop1, ox1, oy1 = self._crop_progress_bar_from_image(image, "bar1")
+            crop2, ox2, oy2 = self._crop_progress_bar_from_image(image, "bar2")
         if crop1 is None or crop1.size == 0 or crop2 is None or crop2.size == 0:
             if self._progress_diag_due("fm_empty"):
                 log(C.PB005, slot="fm", reason="empty", fy=oy1, my=oy2)
@@ -605,6 +715,11 @@ class VisionService:
         """
         names = template_names or HOME_PAGE_PROBE_TEMPLATES
         matched = []
+        try:
+            # 先抓一帧，后续每个模板都从同一帧裁切，避免主页探测连拍十几次。
+            self.capture_screen()
+        except Exception:
+            pass
         for name in names:
             if not self._home_probe_template_enabled(name):
                 continue
@@ -676,6 +791,12 @@ class VisionService:
         2) 赞池可见后，再确认除赞池外所有流程模板均未识别 → 主页。
         返回 (is_home, matched_templates, blockers)。
         """
+        try:
+            # 主页判定会连续读赞池和多枚流程模板，先抓整帧再裁切。
+            self.capture_screen()
+        except Exception:
+            pass
+
         if not self.is_like_pool_present():
             return False, [], ["未检测到赞池"]
 

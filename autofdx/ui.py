@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 import pyautogui
 
+from .capture import shared_capture
 from .config import APP_VERSION
 from .config import CALIBRATION_ITEMS
 from .config import PROJECT_ROOT
@@ -852,11 +853,8 @@ class CalibrationOverlay:
             self.win.update_idletasks()
             self.win.update()
             sleep(0.05)
-            screenshot = cv2.cvtColor(
-                np.array(
-                    pyautogui.screenshot(region=(self.game_left, self.game_top, self.game_width, self.game_height))
-                ),
-                cv2.COLOR_RGB2BGR,
+            screenshot = shared_capture().grab_bgr(
+                self.game_left, self.game_top, self.game_width, self.game_height
             )
 
         # 模板按钮：保存模板图 + 限定匹配区域

@@ -1,6 +1,11 @@
+from time import monotonic
+
 import pyautogui
 
 from .config import WINDOW_TITLE
+
+# 窗口几何短缓存：同一识别周期内多次 match/裁切不必反复枚举窗口。
+_REGION_CACHE_TTL_SEC = 0.05
 
 
 class WindowService:
@@ -8,6 +13,8 @@ class WindowService:
 
     def __init__(self, config_store):
         self.config_store = config_store
+        self._region_cache = None
+        self._region_cache_ts = 0.0
 
     @property
     def config(self):
@@ -21,8 +28,15 @@ class WindowService:
         return wins[0]
 
     def get_window_region(self):
+        now = monotonic()
+        cached = self._region_cache
+        if cached is not None and (now - self._region_cache_ts) <= _REGION_CACHE_TTL_SEC:
+            return cached
         win = self.get_game_window()
-        return win.left, win.top, win.width, win.height
+        region = (win.left, win.top, win.width, win.height)
+        self._region_cache = region
+        self._region_cache_ts = now
+        return region
 
     def denormalize_region(self, region):
         _, _, width, height = self.get_window_region()

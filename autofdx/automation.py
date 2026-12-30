@@ -175,8 +175,7 @@ class AutomationEngine:
             pyautogui.press(key)
 
     def _get_bar_ratios(self):
-        screen = self.vision_service.capture_screen()
-        return self.vision_service.detect_bars(screen)
+        return self.vision_service.detect_bars()
 
     def _poll_home_page_scene(self):
         """周期性探测是否处于主页，并写入 state.scene_label 供悬浮窗展示。"""

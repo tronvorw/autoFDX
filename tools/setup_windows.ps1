@@ -76,6 +76,7 @@ function Test-Imports($pyExe) {
     $checks = @(
         @{ module = "cv2";       label = "opencv-python" },
         @{ module = "numpy";     label = "numpy" },
+        @{ module = "mss";       label = "mss" },
         @{ module = "PIL";       label = "Pillow" },
         @{ module = "pyscreeze"; label = "pyscreeze" },
         @{ module = "pyautogui"; label = "pyautogui" },

@@ -126,6 +126,25 @@ class GameActions:
     def _left_click_sendinput(self) -> None:
         _send_left_click()
 
+    def _move_to(self, x, y) -> None:
+        inp = self._inp()
+        if inp is not None:
+            inp.move_to(x, y)
+        else:
+            pyautogui.moveTo(int(x), int(y))
+
+    def _left_click(self) -> None:
+        inp = self._inp()
+        if inp is not None:
+            inp.left_click()
+        else:
+            self._left_click_sendinput()
+
+    def _double_click(self, interval_sec=0.08) -> None:
+        self._left_click()
+        sleep(max(0.0, float(interval_sec)))
+        self._left_click()
+
     def reset_dynamic_learned_regions(self):
         """清空赞池圆心等动态区域（特殊动作判红始终用用户标定框）。"""
         self.vision_service.reset_learned_progress_bar_regions()
@@ -252,28 +271,17 @@ class GameActions:
         pos = self.vision_service.match(template_name)
         if not pos:
             return None
-        inp = self._inp()
-        if inp is not None:
-            inp.move_to(pos[0], pos[1])
-        else:
-            pyautogui.moveTo(pos[0], pos[1])
+        self._move_to(pos[0], pos[1])
         return pos
 
     def start(self):
         def _click_once():
             if self._click_at_match("start") is None:
                 return
-            inp = self._inp()
-            if inp is not None:
-                self.wait(0.12)
-                inp.left_click()
-                self.wait(0.14)
-                inp.left_click()
-            else:
-                self.wait(0.12)
-                pyautogui.leftClick()
-                self.wait(0.14)
-                pyautogui.leftClick()
+            self.wait(0.12)
+            self._left_click()
+            self.wait(0.14)
+            self._left_click()
             self.wait(0.08)
             self._move_mouse_right_after_click("start")
 
@@ -285,13 +293,8 @@ class GameActions:
         def _click_once():
             if self._click_at_match(key) is None:
                 return
-            inp = self._inp()
-            if inp is not None:
-                self.wait(0.12)
-                inp.click(clicks=2, interval=0.08)
-            else:
-                self.wait(0.12)
-                pyautogui.click(clicks=2, interval=0.08)
+            self.wait(0.12)
+            self._double_click(interval_sec=0.08)
             self.wait(0.08)
             self._move_mouse_right_after_click(key)
 
@@ -308,13 +311,8 @@ class GameActions:
         def _click_once():
             if self._click_at_match(key) is None:
                 return
-            inp = self._inp()
-            if inp is not None:
-                self.wait(0.12)
-                inp.click(clicks=2, interval=0.08)
-            else:
-                self.wait(0.12)
-                pyautogui.click(clicks=2, interval=0.08)
+            self.wait(0.12)
+            self._double_click(interval_sec=0.08)
             self.wait(0.08)
             self._move_mouse_right_after_click(key)
 
@@ -324,17 +322,10 @@ class GameActions:
         def _click_once():
             if self._click_at_match("finish") is None:
                 return
-            inp = self._inp()
-            if inp is not None:
-                self.wait(0.12)
-                inp.left_click()
-                self.wait(0.14)
-                inp.left_click()
-            else:
-                self.wait(0.12)
-                pyautogui.leftClick()
-                self.wait(0.14)
-                pyautogui.leftClick()
+            self.wait(0.12)
+            self._left_click()
+            self.wait(0.14)
+            self._left_click()
             self.wait(0.08)
             self._move_mouse_right_after_click("finish")
 
@@ -345,11 +336,7 @@ class GameActions:
         left, top, width, height = self.window_service.get_window_region()
         x = int(left + (r[0] + r[2]) * width / 2)
         y = int(top + (r[1] + r[3]) * height / 2)
-        inp = self._inp()
-        if inp is not None:
-            inp.move_to(x, y)
-        else:
-            pyautogui.moveTo(x, y)
+        self._move_to(x, y)
 
     def _point_by_1based_index(self, points, index_1based):
         """
@@ -372,15 +359,9 @@ class GameActions:
         """
         if abs_point is None:
             return False
-        inp = self._inp()
-        if inp is not None:
-            inp.move_to(abs_point[0], abs_point[1])
-            sleep(0.08)
-            inp.left_click()
-        else:
-            pyautogui.moveTo(abs_point[0], abs_point[1])
-            sleep(0.08)
-            pyautogui.leftClick()
+        self._move_to(abs_point[0], abs_point[1])
+        sleep(0.08)
+        self._left_click()
         sleep(0.08)
         return True
 
@@ -698,7 +679,7 @@ class GameActions:
         """
         ws = max(1.0, float(timeout_sec))
         log(C.DP001, ws=ws, mode="start_recover")
-        pyautogui.leftClick()
+        self._left_click()
         deadline = monotonic() + ws
         start_seen = False
         while monotonic() < deadline:
@@ -730,24 +711,14 @@ class GameActions:
         norm = rect_map.get(key)
         if (not isinstance(norm, list)) or len(norm) != 4:
             return None
-        left, top, _, _ = self.window_service.get_window_region()
         x1, y1, x2, y2 = self.window_service.denormalize_region(norm)
         if x2 <= x1 or y2 <= y1:
             return None
-        shot = pyautogui.screenshot(region=(left + x1, top + y1, x2 - x1, y2 - y1))
-        return cv2.cvtColor(np.array(shot), cv2.COLOR_RGB2BGR)
+        return self.vision_service.crop_window_bgr(x1, y1, x2, y2)
 
     def _capture_window_rect_bgr(self, rx1, ry1, rx2, ry2):
-        """按窗口内像素矩形截屏，返回 BGR；非法区域返回 None。"""
-        left, top, width, height = self.window_service.get_window_region()
-        rx1 = max(0, min(width, int(rx1)))
-        ry1 = max(0, min(height, int(ry1)))
-        rx2 = max(0, min(width, int(rx2)))
-        ry2 = max(0, min(height, int(ry2)))
-        if rx2 <= rx1 or ry2 <= ry1:
-            return None
-        shot = pyautogui.screenshot(region=(left + rx1, top + ry1, rx2 - rx1, ry2 - ry1))
-        return cv2.cvtColor(np.array(shot), cv2.COLOR_RGB2BGR)
+        """按窗口内像素矩形裁切当前共享帧，返回 BGR；非法区域返回 None。"""
+        return self.vision_service.crop_window_bgr(rx1, ry1, rx2, ry2)
 
     def _special_action_calibration_rect(self):
         """特殊动作按钮：始终使用用户标定外接框（尺寸≈按钮），返回 (rx1, ry1, rx2, ry2)。"""
@@ -1097,11 +1068,8 @@ class GameActions:
         try:
             sleep(max(0.0, float(delay_sec)))
             x, y = self.window_service.denormalize_point([ax, ay])
+            self._move_to(x, y)
             inp = self._inp()
-            if inp is not None:
-                inp.move_to(x, y)
-            else:
-                pyautogui.moveTo(x, y)
             total_units = max(0, int(round(distance * 10.0)))
             full_steps = total_units // 10
             remain_units = total_units % 10
@@ -1130,11 +1098,7 @@ class GameActions:
         """
         ws = max(1.0, float(wait_start_sec))
         log(C.DP001, ws=ws, mode="start_only")
-        inp = self._inp()
-        if inp is not None:
-            inp.left_click()
-        else:
-            pyautogui.leftClick()
+        self._left_click()
         if self.wait_start_button(timeout_sec=ws):
             log(C.DP002, mode="start_only")
             return True
@@ -1146,21 +1110,12 @@ class GameActions:
         在固定坐标执行重复点击，并在两次点击之间保持给定间隔。
         该方法用于“点赞用户按钮”的节奏控制，避免点击过快导致漏触发。
         """
-        inp = self._inp()
-        if inp is not None:
-            inp.move_to(x, y)
-            sleep(0.08)
-            for i in range(count):
-                inp.left_click()
-                if i < count - 1:
-                    sleep(interval_sec)
-        else:
-            pyautogui.moveTo(x, y)
-            sleep(0.08)
-            for i in range(count):
-                pyautogui.leftClick()
-                if i < count - 1:
-                    sleep(interval_sec)
+        self._move_to(x, y)
+        sleep(0.08)
+        for i in range(count):
+            self._left_click()
+            if i < count - 1:
+                sleep(interval_sec)
 
     def give(self):
         points = self.config.get("like_points", [])
