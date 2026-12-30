@@ -7,6 +7,7 @@ import pyautogui
 
 from . import log_codes as C
 from .run_log import log, log_debug
+from .state import InputCancelled
 
 # 女进度条停滞：建立基线后，若连续该秒数内女条（b1）无有效增长则触发停滞（秒）。
 FEMALE_BAR_STALL_NO_INCREASE_SECONDS = 5.0
@@ -72,6 +73,8 @@ class AutomationEngine:
         self._f3_hotkey_handle = None
         self._f11_hotkey_handle = None
         self._f12_hotkey_handle = None
+        self._pressed_hotkeys = set()
+        self._scroll_replay_lock = threading.Lock()
         # 滚轮副线程控制状态：
         # 主线程负责识别与点击；副线程仅根据主线程下发的滚轮指令持续滚动。
         self._scroll_stop_event = threading.Event()
@@ -80,6 +83,7 @@ class AutomationEngine:
         self._scroll_amount = 0
         self._scroll_batch = 0
         self._scroll_thread = None
+        self._phase_input_token = None
         # “实验切换”流程状态：
         # - _experiment_switch_bootstrapped: 当前实验是否已“选定+部署完成”，可直接跑主流程。
         # - _experiment_first_stage_done: 是否已完成“首次启动运行”（E/身体部位）阶段。
@@ -98,6 +102,9 @@ class AutomationEngine:
         # 标记“本轮已由其他流程提前按过 E 打开面板”，
         # 供 _run_experiment_switch_bootstrap 的重入路径去重使用，避免重复按 E。
         self._experiment_panel_preopened = False
+        self._deployment_pending = False
+        self._round_phase = "start"
+        self._recheck_round_phase = False
         # F2 手动切换意图：
         # True 表示“用户已按 F2，且当前已暂停；当用户恢复后，应立即调起下一实验切换”。
         # 该标记只负责“恢复后立即切换”的一次性触发，执行后会立刻清零。
@@ -164,15 +171,8 @@ class AutomationEngine:
         self._start_click_recovery_marked = False
         self._runtime_start_click_recovery_count = 0
 
-    def _inp(self):
-        return self.actions._inp()
-
     def _press_key(self, key):
-        inp = self._inp()
-        if inp is not None:
-            inp.press(key)
-        else:
-            pyautogui.press(key)
+        self.actions.press_key(key)
 
     def _get_bar_ratios(self):
         return self.vision_service.detect_bars()
@@ -400,7 +400,7 @@ class AutomationEngine:
                 if clicked:
                     self.state.log("单高潮模式：点击开始")
                     x, y = self.window_service.denormalize_point(self.config_store.data.get("safe_move_point", [0.95, 0.92]))
-                    pyautogui.moveTo(x, y)
+                    self.actions._move_to(x, y)
                 else:
                     self.state.log("单高潮模式：开始按钮点击未确认，重试")
                     sleep(0.12)
@@ -494,9 +494,9 @@ class AutomationEngine:
         返回 True 表示再次点击已执行（不保证身体部位条已消失）。
         """
         self._press_key("esc")
-        sleep(1.0)
+        self.state.wait_input(1.0)
         self.actions.press_experiment_switch_hotkey()
-        sleep(1.2)
+        self.state.wait_input(1.2)
         return bool(self.actions.click_experiment_card(card_index_1based))
 
     def _deploy_current_experiment_card(self):
@@ -504,10 +504,12 @@ class AutomationEngine:
         在已选定实验卡片的前提下尝试部署（左键 + 可选移动视角）。
         返回 True 表示开始按钮与恢复体力按钮均已就绪。
         """
-        sleep(1.0)
+        self.state.wait_input(1.0)
+        if self.actions.ready_to_start() and self.vision_service.match("recover_stamina_button") is not None:
+            return True
         start_seen, both_ready = self.actions.deploy_and_check_start_recover(timeout_sec=2.0)
         if both_ready:
-            sleep(1.0)
+            self.state.wait_input(1.0)
             return True
         if start_seen:
             return False
@@ -516,7 +518,7 @@ class AutomationEngine:
         log(C.EX007)
         mv_start_seen, mv_both = self.actions.move_camera_burst_deploy_check()
         if mv_both:
-            sleep(1.0)
+            self.state.wait_input(1.0)
             return True
         if mv_start_seen:
             return False
@@ -532,10 +534,9 @@ class AutomationEngine:
         log(C.SR001, n=START_CLICK_FAIL_RECOVERY_THRESHOLD, idx=card_index, marked=cycle_count)
         self.state.set_status("开始按钮失败：重新部署当前实验")
         self._press_key("esc")
-        sleep(1.0)
+        self.state.wait_input(1.0)
         self.actions.press_experiment_switch_hotkey()
-        sleep(1.0)
-        sleep(1.0)
+        self.state.wait_input(2.0)
         if not self.actions.click_experiment_card(card_index):
             log(C.SR003, reason="card_click", idx=card_index)
             return False
@@ -566,15 +567,15 @@ class AutomationEngine:
         self._start_click_recovery_marked = False
         self.actions.reset_dynamic_learned_regions()
         self._press_key("esc")
-        sleep(1.0)
+        self.state.wait_input(1.0)
         self.actions.press_experiment_switch_hotkey()
-        sleep(1.0)
+        self.state.wait_input(1.0)
         self._experiment_panel_preopened = True
 
     def _move_mouse_to_safe_point_after_start(self):
         x, y = self.window_service.denormalize_point(self.config_store.data.get("safe_move_point", [0.95, 0.92]))
-        pyautogui.moveTo(x, y)
-        sleep(0.2)
+        self.actions._move_to(x, y)
+        self.state.wait_input(0.2)
 
     def _click_start_until_confirmed(self, experiment_switch_enabled=False, log_prefix=""):
         """
@@ -596,6 +597,7 @@ class AutomationEngine:
                 self._start_click_recovery_marked = False
                 label = f"{log_prefix}点击开始" if log_prefix else "点击开始"
                 self.state.log(label.strip())
+                self._round_phase = "cum"
                 self._move_mouse_to_safe_point_after_start()
                 return True
 
@@ -639,6 +641,24 @@ class AutomationEngine:
         if not self._ensure_experiment_switch_ready():
             return False
 
+        if self._deployment_pending:
+            # 急停后的旧输入序列已作废。若仍在部署，重新识别同一张卡；
+            # 若玩家自己打开了实验列表，就在当前面板重选同一卡。
+            if self.actions.has_body_part_switch_visible():
+                self._deployment_pending = False
+                self._experiment_panel_preopened = True
+            else:
+                self.state.set_status("重新检查当前实验部署")
+                if self._deploy_current_experiment_card():
+                    self._complete_experiment_deployment()
+                    return True
+                self.state.check_input()
+                self._deployment_pending = False
+                self._experiment_card_index += 1
+                self._reopen_experiment_panel_with_esc()
+                self._experiment_panel_preopened = True
+                return False
+
         # “首次启动运行”阶段只执行一次；
         # 后续自动切换实验时，直接回到“尝试选定实验”阶段，不重复按 E/点身体部位。
         if not self._experiment_first_stage_done:
@@ -648,7 +668,7 @@ class AutomationEngine:
             self._save_card_index_to_config(self._experiment_card_index)
             self.actions.press_experiment_switch_hotkey()
             # 按下 E 后延时 1s，再点击身体部位（流程.md 第2条：延时1秒）。
-            sleep(1.0)
+            self.state.wait_input(1.0)
             # 身体部位仅使用 2 号与 5 号；首次启动固定先点 2 号。
             if not self.actions.click_body_part(2):
                 self.state.manual_pause = True
@@ -665,7 +685,7 @@ class AutomationEngine:
                 self.state.set_status("重新打开实验面板")
                 self.actions.press_experiment_switch_hotkey()
                 # 流程.md 第5条：打开实验面板后等待 1s 再进入尝试选定实验阶段。
-                sleep(1.0)
+                self.state.wait_input(1.0)
 
         while (not self.state.stop_requested) and (self.state.pending_calibration is None):
             if self._wait_if_paused_or_interrupted():
@@ -677,7 +697,7 @@ class AutomationEngine:
                     self.state.set_status("实验已用尽：切换到身体部位5号")
                     log(C.EX005, reason="exhausted_body", from_idx=self._current_body_part_index, to=5)
                     self.actions.click_body_part(2)
-                    sleep(0.5)
+                    self.state.wait_input(0.5)
                     self.actions.click_body_part(5)
                     self._current_body_part_index = 5
                     self._experiment_card_index = 1
@@ -691,7 +711,7 @@ class AutomationEngine:
 
             self._save_card_index_to_config(self._experiment_card_index)
             # 流程.md 第3条：进入【尝试选定实验】后延时 1s 再点击实验卡片。
-            sleep(1.0)
+            self.state.wait_input(1.0)
             log(C.EX002, idx=self._experiment_card_index)
             clicked = self.actions.click_experiment_card(self._experiment_card_index)
             if not clicked:
@@ -725,7 +745,7 @@ class AutomationEngine:
                         to=5,
                     )
                     self.actions.click_body_part(2)
-                    sleep(0.5)
+                    self.state.wait_input(0.5)
                     self.actions.click_body_part(5)
                     self._current_body_part_index = 5
                     self._experiment_card_index = 1
@@ -738,27 +758,23 @@ class AutomationEngine:
                 return False
 
             # ── 流程.md 第4条：【尝试部署实验】──
+            self._deployment_pending = True
             self.state.set_status("尝试部署实验")
             # 流程第1步：进入部署阶段后先延时1秒，再点击鼠标左键。
-            sleep(1.0)
+            self.state.wait_input(1.0)
             start_seen, both_ready = self.actions.deploy_and_check_start_recover(timeout_sec=2.0)
             if both_ready:
                 # 部署成功后先等待 1s，再进入正常运行阶段。
-                sleep(1.0)
-                self.actions.reset_dynamic_learned_regions()
-                self._experiment_switch_bootstrapped = True
-                self._experiment_cycle_count = 0
-                self.state.set_status("实验切换完成")
-                log(C.EX003, idx=self._experiment_card_index)
+                self.state.wait_input(1.0)
+                self._complete_experiment_deployment()
                 return True
             if start_seen:
+                self.state.check_input()
+                self._deployment_pending = False
                 log(C.EX004, reason="no_recover", idx=self._experiment_card_index)
                 self._experiment_card_index += 1
                 self.actions.reset_dynamic_learned_regions()
-                self._press_key("esc")
-                sleep(1.0)
-                self.actions.press_experiment_switch_hotkey()
-                sleep(1.0)
+                self._reopen_experiment_panel_with_esc()
                 continue
 
             # ── 流程.md 第5条：开始按钮未出现 →【移动视角部署】5 秒内连续移动视角并左键 ──
@@ -772,31 +788,33 @@ class AutomationEngine:
                 mv_start_seen, mv_both = self.actions.move_camera_burst_deploy_check()
                 if mv_both:
                     log(C.EX008, reason="ok")
-                    sleep(1.0)
-                    self.actions.reset_dynamic_learned_regions()
-                    self._experiment_switch_bootstrapped = True
-                    self._experiment_cycle_count = 0
-                    self.state.set_status("实验切换完成")
-                    log(C.EX003, idx=self._experiment_card_index)
+                    self.state.wait_input(1.0)
+                    self._complete_experiment_deployment()
                     return True
+                self.state.check_input()
+                self._deployment_pending = False
                 if mv_start_seen:
                     log(C.EX008, reason="no_recover")
                     self._experiment_card_index += 1
-                    self._press_key("esc")
-                    sleep(1.0)
-                    self.actions.press_experiment_switch_hotkey()
-                    sleep(1.0)
+                    self._reopen_experiment_panel_with_esc()
                     continue
                 # 5 秒内始终未出现开始按钮（或未达到双条件）→ 【切换下一实验】。
                 log(C.EX004, reason="all_fail", idx=self._experiment_card_index)
                 self._experiment_card_index += 1
-                self._press_key("esc")
-                sleep(1.0)
-                self.actions.press_experiment_switch_hotkey()
-                sleep(1.0)
+                self._reopen_experiment_panel_with_esc()
                 continue
 
         return False
+
+    def _complete_experiment_deployment(self):
+        self.state.check_input()
+        self.actions.reset_dynamic_learned_regions()
+        self._deployment_pending = False
+        self._experiment_switch_bootstrapped = True
+        self._experiment_cycle_count = 0
+        self._round_phase = "start"
+        self.state.set_status("实验切换完成")
+        log(C.EX003, idx=self._experiment_card_index)
 
     def _scroll_worker_loop(self):
         """
@@ -817,14 +835,15 @@ class AutomationEngine:
                 sleep(0.005)
                 continue
 
-            for _ in range(batch):
-                if (not self._scroll_enabled) or self.state.manual_pause or self._scroll_stop_event.is_set():
-                    break
-                inp = self.actions._inp()
-                if inp is not None:
-                    inp.scroll(amount)
-                else:
-                    pyautogui.scroll(amount)
+            try:
+                # 不得在快速暂停/恢复后重新消费旧阶段的滚轮参数。
+                with self.state.input_session(token=self._phase_input_token):
+                    for _ in range(batch):
+                        if not self._scroll_enabled or self._scroll_stop_event.is_set():
+                            break
+                        self.actions.scroll(amount)
+            except InputCancelled:
+                continue
 
     def _start_scroll_worker(self):
         if self._scroll_thread is None or (not self._scroll_thread.is_alive()):
@@ -854,44 +873,19 @@ class AutomationEngine:
         - 按一次暂停自动流程
         - 再按一次恢复流程
         """
-        # 标定层期间保持暂停，避免误恢复导致鼠标继续被脚本接管。
-        if str(self.state.current_status).startswith("标定中"):
-            log(C.HK001, reason="calibration")
-            return
-
-        self.state.manual_pause = not self.state.manual_pause
-        if self.state.manual_pause:
-            self.state.set_status("F1紧急暂停")
+        # 切断输入不依赖 Tk 消息循环；恢复则等 Tk 把焦点交还游戏。
+        if not self.state.manual_pause or self.state.resume_requested is not None:
+            self.state.emergency_pause("F1 紧急暂停")
             log(C.HK001, action="pause")
+        elif self.state.calibration_active or self.state.pending_calibration is not None or self._scroll_replay_lock.locked():
+            self.state.cancel_inputs()
+            log(C.HK001, reason="calibration")
         else:
-            # 主线程里收起展开的子页面，避免遮挡游戏区域、影响模板匹配。
-            self.state.collapse_subpanels_request = True
-            # 若此前由 F2 声明了“恢复后立即切换下一实验”，
-            # 则恢复状态文案要明确提示“下一步会先切换”，避免用户误判脚本会先继续当前实验。
-            if self._f2_pending_switch_after_resume:
-                self.state.set_status("F1恢复运行，准备切换下一实验")
-                log(C.HK002, action="resume_switch")
-            else:
-                self.state.set_status("F1恢复运行")
-                log(C.HK002, action="resume")
+            self.state.request_resume("F1")
 
     def _wait_if_paused_or_interrupted(self):
-        """
-        在流程执行中统一处理“暂停/中断”：
-        - stop_requested 或进入标定（pending_calibration）时，返回 True 让上层中断当前流程；
-        - manual_pause 时阻塞等待，直到用户恢复；
-        - 若恢复后存在 F2 的“立即切换下一实验”请求，返回 True 终止当前阶段，
-          让主循环马上进入“切换下一实验”分支。
-        """
-        if self.state.stop_requested or self.state.pending_calibration is not None:
-            return True
-
-        while self.state.manual_pause:
-            if self.state.stop_requested or self.state.pending_calibration is not None:
-                return True
-            sleep(0.1)
-        # 关键点：F2 触发后，恢复时立即打断当前阶段，避免继续执行旧流程，
-        # 从而保证“恢复后马上调起切换下一实验”。
+        """取消旧流程；F2 恢复时继续保留优先换卡语义。"""
+        self.state.check_input()
         if self._f2_pending_switch_after_resume:
             return True
         return False
@@ -928,34 +922,23 @@ class AutomationEngine:
             self.state.set_status("自动补充体力：已检测到体力不足，但未匹配到独立补充按钮")
             return
         self.state.set_status("自动补充体力：点击独立补充按钮并确认凝胶")
-        inp = self._inp()
-        if inp is not None:
-            inp.move_to(supplement_pos[0], supplement_pos[1])
-            sleep(0.12)
-            inp.left_click()
-        else:
-            pyautogui.moveTo(supplement_pos[0], supplement_pos[1])
-            sleep(0.12)
-            pyautogui.leftClick()
+        self.actions._move_to(*supplement_pos)
+        self.state.wait_input(0.12)
+        self.actions._left_click()
         t_end = time() + 1.0
         while time() < t_end:
             if self._wait_if_paused_or_interrupted():
                 return
-            sleep(min(0.08, t_end - time()))
+            self.state.wait_input(min(0.08, t_end - time()))
         rect = self.config_store.data.get("calibration_rects", {}).get("use_gel_confirm")
         if not isinstance(rect, (list, tuple)) or len(rect) != 4:
             return
         nx = (float(rect[0]) + float(rect[2])) / 2.0
         ny = (float(rect[1]) + float(rect[3])) / 2.0
         x, y = self.window_service.denormalize_point([nx, ny])
-        if inp is not None:
-            inp.move_to(x, y)
-            sleep(0.08)
-            inp.left_click()
-        else:
-            pyautogui.moveTo(x, y)
-            sleep(0.08)
-            pyautogui.leftClick()
+        self.actions._move_to(x, y)
+        self.state.wait_input(0.08)
+        self.actions._left_click()
 
     def _wait_until_start_visible_again(self, log_message="等待开始"):
         """
@@ -978,7 +961,7 @@ class AutomationEngine:
         - 用户恢复（通常按 F1）后，主循环会优先执行切换分支。
         """
         experiment_switch_enabled = bool(self.config_store.data.get("experiment_switch_enabled", False))
-        self.state.manual_pause = True
+        self.state.emergency_pause("F2 已暂停", focus=False)
         if not experiment_switch_enabled:
             # 未开启实验切换时不保留待切换标记，避免恢复后触发无意义分支。
             self._f2_pending_switch_after_resume = False
@@ -1016,50 +999,27 @@ class AutomationEngine:
             log(C.HK004, action="off")
 
     def _toggle_all_calibration_overlay_by_f12(self):
-        """
-        F12 调试三段式流程：
-        1) 首次按下：弹出标定项选择窗口；
-        2) 选择完成后再按一次：显示所选标定叠加；
-        3) 再按一次：收起叠加并结束本轮。
-        """
-        phase = str(getattr(self.state, "calibration_overlay_phase", "idle"))
-        if phase == "idle":
-            self.state.show_all_calibration_overlay = False
-            self.state.open_calibration_overlay_selector = True
-            self.state.calibration_overlay_phase = "await_selection"
-            log(C.HK005, action="select")
-            return
-        if phase == "await_selection":
-            log(C.HK005, action="await")
-            return
-        if phase == "ready_to_show":
-            selected = list(getattr(self.state, "calibration_overlay_selected_keys", []))
-            if not selected:
-                # 防御：无选择时回到第一步
-                self.state.open_calibration_overlay_selector = True
-                self.state.calibration_overlay_phase = "await_selection"
-                log(C.HK005, reason="empty")
-                return
-            self.state.show_all_calibration_overlay = True
-            self.state.calibration_overlay_phase = "showing"
-            log(C.HK005, action="show")
-            return
-        if phase == "showing":
-            self.state.show_all_calibration_overlay = False
-            self.state.calibration_overlay_phase = "idle"
-            self.state.calibration_overlay_selected_keys = []
-            log(C.HK005, action="hide")
-            return
-        # 异常状态兜底
-        self.state.show_all_calibration_overlay = False
-        self.state.open_calibration_overlay_selector = False
-        self.state.calibration_overlay_phase = "idle"
-        self.state.calibration_overlay_selected_keys = []
-        log(C.HK005, action="reset")
+        self.state.preview_requested.set()
 
-    def _replay_pull_new_experiment_scroll_by_f11(self):
-        """F11 调试：随时重播“拉出新实验滚动”标定动作。"""
-        self.actions.replay_pull_new_experiment_scroll_action(delay_sec=1.0)
+    def request_scroll_replay(self):
+        """重播不会占住热键线程，F1 在倒计时或滚动中仍可取消。"""
+        if not self._scroll_replay_lock.acquire(blocking=False):
+            return
+        token = self.state.input_token()
+
+        def replay():
+            try:
+                with self.state.input_session(allow_paused=True, token=token):
+                    self.actions.replay_pull_new_experiment_scroll_action(delay_sec=1.0)
+            except InputCancelled:
+                pass
+            except Exception as exc:
+                self.state.set_status(f"滚动重播失败：{exc}")
+                log(C.SC001, ok=0, err=exc)
+            finally:
+                self._scroll_replay_lock.release()
+
+        threading.Thread(target=replay, daemon=True, name="autofdx-calibration-scroll").start()
 
     def _esc_until_recover_stamina_button_hidden(self):
         """
@@ -1130,9 +1090,9 @@ class AutomationEngine:
         最后再等待 1s，交由后续流程进入“尝试选定实验”阶段。
         """
         self._press_key("esc")
-        sleep(1.0)
+        self.state.wait_input(1.0)
         self.actions.press_experiment_switch_hotkey()
-        sleep(1.0)
+        self.state.wait_input(1.0)
 
     def _special_action_visible_for_stall(self):
         """特殊动作按钮是否可见（模板或变红），用于女条停滞武装/恢复。"""
@@ -1509,7 +1469,8 @@ class AutomationEngine:
                 sleep(idle_sleep)
                 continue
             if self.actions.press_main_keyboard_one_after_delay(
-                delay_sec=press_delay_sec, abort_check=self._special_action_should_abort
+                delay_sec=press_delay_sec, abort_check=self._special_action_should_abort,
+                token=self._phase_input_token,
             ):
                 self._special_action_last_trigger_ts = now_ts
                 self._special_action_wait_sensitive_rise = True
@@ -1774,21 +1735,30 @@ class AutomationEngine:
         return True
 
     def _register_hotkeys(self):
-        # suppress=False 保持 F1 原生行为不被拦截，仅增加脚本暂停能力。
+        def on_press(key, action):
+            def handle(event):
+                if event.event_type == keyboard.KEY_UP:
+                    self._pressed_hotkeys.discard(key)
+                elif key not in self._pressed_hotkeys:
+                    self._pressed_hotkeys.add(key)
+                    action()
+            return keyboard.hook_key(key, handle, suppress=False)
+
+        # 按下即处理；长按产生的重复 KEY_DOWN 不会反复暂停和恢复。
         if self._f1_hotkey_handle is None:
-            self._f1_hotkey_handle = keyboard.add_hotkey("f1", self._toggle_pause_by_f1, suppress=False)
+            self._f1_hotkey_handle = on_press("f1", self._toggle_pause_by_f1)
         if self._f2_hotkey_handle is None:
             self._f2_hotkey_handle = keyboard.add_hotkey("f2", self._pause_and_switch_next_experiment_by_f2, suppress=False)
         if self._f3_hotkey_handle is None:
             self._f3_hotkey_handle = keyboard.add_hotkey("f3", self._toggle_like_force_next_by_f3, suppress=False)
         if self._f11_hotkey_handle is None:
-            self._f11_hotkey_handle = keyboard.add_hotkey("f11", self._replay_pull_new_experiment_scroll_by_f11, suppress=False)
+            self._f11_hotkey_handle = on_press("f11", self.request_scroll_replay)
         if self._f12_hotkey_handle is None:
-            self._f12_hotkey_handle = keyboard.add_hotkey("f12", self._toggle_all_calibration_overlay_by_f12, suppress=False)
+            self._f12_hotkey_handle = on_press("f12", self._toggle_all_calibration_overlay_by_f12)
 
     def _unregister_hotkeys(self):
         if self._f1_hotkey_handle is not None:
-            keyboard.remove_hotkey(self._f1_hotkey_handle)
+            keyboard.unhook(self._f1_hotkey_handle)
             self._f1_hotkey_handle = None
         if self._f2_hotkey_handle is not None:
             keyboard.remove_hotkey(self._f2_hotkey_handle)
@@ -1797,10 +1767,10 @@ class AutomationEngine:
             keyboard.remove_hotkey(self._f3_hotkey_handle)
             self._f3_hotkey_handle = None
         if self._f11_hotkey_handle is not None:
-            keyboard.remove_hotkey(self._f11_hotkey_handle)
+            keyboard.unhook(self._f11_hotkey_handle)
             self._f11_hotkey_handle = None
         if self._f12_hotkey_handle is not None:
-            keyboard.remove_hotkey(self._f12_hotkey_handle)
+            keyboard.unhook(self._f12_hotkey_handle)
             self._f12_hotkey_handle = None
         # 兜底：移除本进程注册的其余钩子，避免关闭后热键仍驻留导致“像没退出”。
         try:
@@ -1811,6 +1781,7 @@ class AutomationEngine:
     def loop_once(self):
         # 单高潮模式优先级最高：开启后仅保留“开始/单高潮/再来一次”三按钮流程（赞池轮询仅在其中生效）。
         if self._single_cum_mode_enabled():
+            self._round_phase = "start"
             self._run_single_cum_mode_once()
             return
 
@@ -1829,6 +1800,8 @@ class AutomationEngine:
             if not self._ensure_experiment_switch_ready():
                 sleep(0.2)
                 return
+            self._deployment_pending = False
+            self._round_phase = "start"
             self._switch_next_experiment_after_f2_resume()
             self._f2_pending_switch_after_resume = False
             return
@@ -1841,6 +1814,7 @@ class AutomationEngine:
             self._experiment_cycle_count = 0
             self._current_body_part_index = 2
             self._switch_after_five_on_start_pending = False
+            self._deployment_pending = False
         else:
             if not self._ensure_experiment_switch_ready():
                 sleep(0.2)
@@ -1889,6 +1863,37 @@ class AutomationEngine:
                     self._experiment_panel_preopened = True
                 return
 
+        if self._recheck_round_phase:
+            if self.actions.ready_to_finish():
+                self._round_phase = "finish"
+            elif self.actions.ready_to_cum():
+                self._round_phase = "cum"
+            elif self.actions.ready_to_start():
+                self._round_phase = "start"
+            self._recheck_round_phase = False
+        if self._round_phase == "start":
+            while not self.actions.ready_to_start():
+                if self._wait_if_paused_or_interrupted():
+                    return
+                self.state.log("等待开始")
+                self.state.wait_input(0.2)
+
+            self._maybe_auto_refill_stamina_before_start()
+            if self._wait_until_start_visible_again():
+                return
+            start_result = self._click_start_until_confirmed(experiment_switch_enabled=experiment_switch_enabled)
+            if start_result is not True:
+                return
+            self._round_phase = "cum"
+
+        if self._round_phase == "cum":
+            if not self._run_cum_phase(experiment_switch_enabled):
+                return
+            self._round_phase = "finish"
+        self._run_finish_phase(experiment_switch_enabled)
+        self._round_phase = "start"
+
+    def _run_cum_phase(self, experiment_switch_enabled):
         # 进度条平衡容差（作用于平滑后的 diff，见下方 EMA）：
         # 调整为更细更及时：减小死区、提高采样频率。
         bar_balance_tolerance = 0.010
@@ -1897,25 +1902,6 @@ class AutomationEngine:
         # 强约束：默认关闭滚轮，仅在“点击开始后~点击高潮前”临时开启。
         self._scroll_enabled = False
         self._clear_scroll_command()
-
-        while not self.actions.ready_to_start():
-            if self._wait_if_paused_or_interrupted():
-                return
-            self.state.log("等待开始")
-            sleep(0.2)
-
-        # 回合结束后再进关：此时「开始」已出现；若开启自动补体力且检测到体力提示，则先处理再点「开始」。
-        self._maybe_auto_refill_stamina_before_start()
-        if self._wait_until_start_visible_again():
-            return
-
-        start_result = self._click_start_until_confirmed(
-            experiment_switch_enabled=experiment_switch_enabled,
-        )
-        if start_result is False:
-            return
-        if start_result == "rebootstrap":
-            return
 
         # “点击开始后~点击高潮前”阶段：
         # 若发生女进度条停滞，则按新规则执行恢复，并在恢复后继续留在当前实验。
@@ -1937,6 +1923,7 @@ class AutomationEngine:
             self._special_action_last_trigger_ts = 0.0
             self._reset_special_action_rise_gate()
             self._special_action_phase_started_at = time()
+            self._phase_input_token = self.state.input_token()
             self._special_action_monitor_active = True
 
             # 仅在“点击开始后~点击高潮前”阶段启用滚轮纠偏。
@@ -2018,7 +2005,7 @@ class AutomationEngine:
                             self._clear_scroll_command()
                         next_balance_check_at = now + balance_check_interval_sec
                     # 主线程优先响应按钮检测，轮询频率高于滚轮参数刷新频率。
-                    sleep(0.06)
+                    self.state.wait_input(0.06)
             finally:
                 # 无论正常进入高潮、手动中断或异常，都立即停滚轮并停用停滞监测。
                 self._scroll_enabled = False
@@ -2051,6 +2038,9 @@ class AutomationEngine:
             # 高潮阶段点击优先速度，缩短间隔。
             self.actions.wait(0.1)
 
+        return True
+
+    def _run_finish_phase(self, experiment_switch_enabled):
         finish_wait = self._wait_for_finish_button_with_esc_recovery()
         if finish_wait == "interrupted":
             return
@@ -2080,6 +2070,7 @@ class AutomationEngine:
                 self.actions.wait(0.12)
                 continue
             self.state.log("点击结束")
+            self._round_phase = "start"
             self.actions.wait(0.2)
             # 主模式：再来一次成功后检测赞池一次（或消费 like_force_next）。
             self._maybe_like_after_finish_main()
@@ -2103,25 +2094,24 @@ class AutomationEngine:
         self._start_special_action_monitor()
         # 原固定 sleep(2) 会在用户立刻关闭窗口时仍阻塞 2 秒，延迟释放热键与退出。
         _sleep_interruptible(2.0, self.state)
-        if not self.state.stop_requested:
+        if not self.state.stop_requested and self.state.current_status == "init":
             self.state.set_status("初始化完成")
         try:
             while not self.state.stop_requested:
                 self._poll_home_page_scene()
-                if self.state.manual_pause:
-                    if self.state.current_status not in (
-                        "F1紧急暂停",
-                        "标定中",
-                        "取消标定",
-                    ) and not self.state.current_status.startswith("已应用标定"):
-                        self.state.set_status("手动暂停")
+                if self.state.should_interrupt():
                     # 分段睡眠，便于 stop_requested 后尽快结束循环
                     _sleep_interruptible(0.2, self.state)
                     continue
 
                 try:
-                    self.loop_once()
+                    with self.state.input_session():
+                        self.loop_once()
+                except InputCancelled:
+                    self._recheck_round_phase = True
                 except Exception as exc:
+                    if self.state.should_interrupt():
+                        continue
                     self.state.set_status(f"异常: {exc}")
                     log(C.SYS001, err=exc)
                     _sleep_interruptible(1.0, self.state)

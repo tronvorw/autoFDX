@@ -1,3 +1,4 @@
+import logging
 import os
 import threading
 import tkinter as tk
@@ -6,15 +7,14 @@ from tkinter import font as tkfont
 from tkinter import messagebox
 from tkinter import scrolledtext
 from tkinter import ttk
-import ctypes
 from pathlib import Path
 from time import monotonic, sleep
 
 import cv2
 import numpy as np
-import pyautogui
 
 from .capture import shared_capture
+from .layout_adapt import LayoutAdapter, save_layout_profile_from_config
 from .config import APP_VERSION
 from .config import CALIBRATION_ITEMS
 from .config import PROJECT_ROOT
@@ -27,13 +27,16 @@ from .reference_layout import reference_rect_for
 from .run_log import log
 from .self_update import prepare_tag_source_folder
 from .self_update import spawn_post_exit_apply
+from .ui_panel import CALIBRATION_GROUPS, CALIBRATION_LABELS, ControlPanel
+from .ui_theme import (
+    BG_APP, BG_CARD, BG_SUBCARD, FG_MAIN, FG_MUTED,
+    button, install_theme, label,
+)
 from .update_check import fetch_latest_update_candidate
 from .update_check import github_tree_url_for_tag
 from .update_check import is_remote_newer
 from .vision_service import like_pool_annulus_radii, sample_hsv_profile
-
-BG_APP = "#0f172a"
-
+from .win_window import focus_console, set_overlay_z_order
 
 def _draw_like_pool_annulus_on_canvas(canvas, x1, y1, x2, y2, rw, outer_color="#00ff88", inner_color="#c084fc"):
     """
@@ -54,25 +57,16 @@ def _draw_like_pool_annulus_on_canvas(canvas, x1, y1, x2, y2, rw, outer_color="#
     return [cx_abs - rout, cy_abs - rout, cx_abs + rout, cy_abs + rout]
 
 
-BG_CARD = "#111827"
-BG_SUBCARD = "#1f2937"
-FG_MAIN = "#e5e7eb"
-FG_MUTED = "#9ca3af"
-ACCENT = "#2563eb"
-BTN_BG = "#334155"
-BTN_HOVER = "#475569"
-BTN_DANGER = "#b83b3b"
-BTN_SUCCESS = "#3aa655"
-# 自定义标题栏区域：与主内容区背景区分，便于一眼分辨“可拖动标题区 / 内容区”
-HEADER_BAR_BG = "#0b1224"
 class CalibrationOverlay:
     """单项标定层：按标定类型绘制矩形或圆点。"""
 
-    def __init__(self, root, config_store, state, window_service):
+    def __init__(self, root, config_store, state, window_service, replay_scroll=None):
         self.root = root
         self.config_store = config_store
         self.state = state
         self.window_service = window_service
+        self.replay_scroll = replay_scroll
+        self.layout = LayoutAdapter(window_service)
         self.win = None
         self.canvas = None
         self.item_key = None
@@ -90,6 +84,12 @@ class CalibrationOverlay:
         self.edge_threshold = 12
         # 女/男进度条：与「敏感进度条」同宽同高、横坐标对齐，仅允许整体上下平移；见 open_for_item / clamp。
         self._bar_lock = None
+        # 开始/再来一次：复用对方已标定框，锁定后只需回车截图。
+        self._shared_button_lock = False
+        self._shared_button_source = None
+        # 用户1/2/3、点赞用户1/2/3：同列横坐标一致，后标的点只允许上下移动。
+        self._like_x_lock = None
+        self._like_x_source_label = None
         # 本次打开是否用参考布局预放了框（未写入配置，确认保存后才落盘）。
         self._placed_from_reference = False
 
@@ -126,6 +126,115 @@ class CalibrationOverlay:
             or self._is_pull_new_experiment_scroll_item()
             or self._is_use_gel_confirm_item()
         )
+
+    _LIKE_X_GROUPS = {
+        "like1": ("like1", "like2", "like3"),
+        "like2": ("like1", "like2", "like3"),
+        "like3": ("like1", "like2", "like3"),
+        "like4": ("like4", "like5", "like6"),
+        "like5": ("like4", "like5", "like6"),
+        "like6": ("like4", "like5", "like6"),
+    }
+    _LIKE_X_LABELS = {
+        "like1": "用户1",
+        "like2": "用户2",
+        "like3": "用户3",
+        "like4": "点赞用户1",
+        "like5": "点赞用户2",
+        "like6": "点赞用户3",
+    }
+
+    def _like_column_anchor(self):
+        """同列里更早标定过的点，作为横坐标锚点。当前项自己是锚点时返回 None。"""
+        group = self._LIKE_X_GROUPS.get(self.item_key)
+        if group is None:
+            return None
+        done = self.config.get("calibration_done", {})
+        rects = self.config.get("calibration_rects", {})
+        for key in group:
+            if not done.get(key):
+                continue
+            if key == self.item_key:
+                return None
+            rect = rects.get(key)
+            if not (isinstance(rect, (list, tuple)) and len(rect) == 4):
+                continue
+            try:
+                return key, float(rect[0])
+            except Exception:
+                continue
+        return None
+
+    def _apply_like_column_x_lock(self, width):
+        self._like_x_lock = None
+        self._like_x_source_label = None
+        anchor = self._like_column_anchor()
+        if anchor is None:
+            return
+        key, x_norm = anchor
+        px = int(round(float(x_norm) * width))
+        px = max(0, min(max(0, self.game_width - 1), px))
+        py = int(self.point[1])
+        self.point = [px, py]
+        self.rect = [px - 1, py - 1, px + 1, py + 1]
+        self._like_x_lock = px
+        self._like_x_source_label = self._LIKE_X_LABELS.get(key, key)
+
+    def _sync_like_column_x(self, x_norm):
+        """保存同列任一点时，把已标定的其余点横坐标改成同一个值，纵坐标保留。"""
+        group = self._LIKE_X_GROUPS.get(self.item_key)
+        if group is None:
+            return
+        done = self.config.get("calibration_done", {})
+        rects = self.config.setdefault("calibration_rects", {})
+        x = float(x_norm)
+        for key in group:
+            if key == self.item_key or not done.get(key):
+                continue
+            rect = rects.get(key)
+            if not (isinstance(rect, (list, tuple)) and len(rect) == 4):
+                continue
+            y = float(rect[1])
+            rects[key] = [x, y, x, y]
+
+    def _paired_start_finish_key(self):
+        if self.item_key == "start":
+            return "finish"
+        if self.item_key == "finish":
+            return "start"
+        return None
+
+    def _shared_start_finish_rect_norm(self):
+        """开始/再来一次：若对方已标定，返回对方矩形供复用。"""
+        other = self._paired_start_finish_key()
+        if other is None:
+            return None
+        done = self.config.get("calibration_done", {})
+        if not done.get(other):
+            return None
+        rect = self.config.get("calibration_rects", {}).get(other)
+        if not (isinstance(rect, (list, tuple)) and len(rect) == 4):
+            return None
+        try:
+            vals = [float(v) for v in rect]
+        except Exception:
+            return None
+        if vals[2] <= vals[0] or vals[3] <= vals[1]:
+            return None
+        self._shared_button_source = other
+        return vals
+
+    def _sync_start_finish_shared_rect(self, norm):
+        """保存开始或再来一次时，把同一矩形同步给已标定的对方。"""
+        other = self._paired_start_finish_key()
+        if other is None:
+            return
+        done = self.config.get("calibration_done", {})
+        if not done.get(other):
+            return
+        shared = [float(v) for v in norm]
+        self.config.setdefault("calibration_rects", {})[other] = shared
+        self.config.setdefault("template_regions", {})[other] = list(shared)
 
     def _is_experiment_switch_item(self):
         return self.item_key == "experiment_switch"
@@ -235,25 +344,31 @@ class CalibrationOverlay:
     def open_for_item(self, item_key, item_label):
         if self.is_open():
             self.cancel()
+        self.state.calibration_active = True
         self.item_key = item_key
         self.item_label = item_label
         self.scroll_distance_var = None
         self.ring_width_var = None
         # 女/男条锁定状态在下方按敏感进度条结果设置；未进入锁定时必须为 None。
         self._bar_lock = None
+        self._shared_button_lock = False
+        self._shared_button_source = None
+        self._like_x_lock = None
+        self._like_x_source_label = None
         self._placed_from_reference = False
 
-        left, top, width, height = self.window_service.get_window_region()
+        left, top, width, height = self.window_service.get_visible_game_region()
         self.game_left, self.game_top, self.game_width, self.game_height = left, top, width, height
         done_map = self.config.get("calibration_done", {})
         item_done = bool(done_map.get(item_key, False))
+        adapted = self.layout.rect(item_key, width, height)
         if item_done:
-            r = self.config["calibration_rects"].get(item_key, [0.4, 0.4, 0.5, 0.5])
+            r = adapted or self.config["calibration_rects"].get(item_key, [0.4, 0.4, 0.5, 0.5])
             self.rect = [int(r[0] * width), int(r[1] * height), int(r[2] * width), int(r[3] * height)]
         else:
-            # 未标定：优先把作者参考布局适配到当前窗口，用户确认后再保存坐标与截图。
-            # 没有参考数据的项仍放在窗口中心，避免框落在看不见的边缘。
-            adapted = reference_rect_for(item_key, width, height)
+            # 未标定：优先用 16:9 / 16:10 两套标定插值到当前窗口。
+            if adapted is None:
+                adapted = reference_rect_for(item_key, width, height)
             if adapted is not None:
                 self.rect = norm_rect_to_pixels(adapted, width, height)
                 self._placed_from_reference = True
@@ -267,7 +382,7 @@ class CalibrationOverlay:
             self.point = [cx, cy]
             self.rect = [cx - 1, cy - 1, cx + 1, cy + 1]
             if self._is_pull_new_experiment_scroll_item():
-                action = self.config.get("pull_new_experiment_scroll_action", {})
+                action = self.layout.pull_scroll_action(width, height)
                 # 只有已经标定过才回读历史点。未标定时配置里的 (0.5, 0.5) 是占位值，
                 # 不能盖掉刚刚适配好的参考点。
                 if item_done:
@@ -294,7 +409,7 @@ class CalibrationOverlay:
         elif self._is_experiment_switch_item():
             # 若历史已存在 12 点实验网格，优先用历史点位反推矩形，
             # 让用户二次标定时能在上次结果基础上微调。
-            exp_points = self.config.get("experiment_points", [])
+            exp_points = self.layout.points("experiment_points", width, height)
             if isinstance(exp_points, list) and len(exp_points) == 12:
                 px = [int(p[0] * width) for p in exp_points if isinstance(p, list) and len(p) == 2]
                 py = [int(p[1] * height) for p in exp_points if isinstance(p, list) and len(p) == 2]
@@ -303,7 +418,7 @@ class CalibrationOverlay:
                     self._placed_from_reference = False
         elif self._is_body_part_item():
             # 身体部位模式读取历史 7 点，便于二次标定时直接微调。
-            part_points = self.config.get("body_part_points", [])
+            part_points = self.layout.points("body_part_points", width, height)
             if isinstance(part_points, list) and len(part_points) == 7:
                 px = [int(p[0] * width) for p in part_points if isinstance(p, list) and len(p) == 2]
                 py = [int(p[1] * height) for p in part_points if isinstance(p, list) and len(p) == 2]
@@ -357,6 +472,20 @@ class CalibrationOverlay:
                     # 宽高已跟敏感条对齐，不再宣称这是参考布局原框。
                     self._placed_from_reference = False
 
+        shared_norm = self._shared_start_finish_rect_norm()
+        if shared_norm is not None:
+            # 开始与再来一次同位置同大小：后标的一项直接复用已有框，只需回车截图。
+            self.rect = [
+                int(shared_norm[0] * width),
+                int(shared_norm[1] * height),
+                int(shared_norm[2] * width),
+                int(shared_norm[3] * height),
+            ]
+            self._shared_button_lock = True
+            self._placed_from_reference = False
+
+        self._apply_like_column_x_lock(width)
+
         self.win = tk.Toplevel(self.root)
         self.win.title(f"标定: {item_label}")
         # 去掉系统标题栏与边框，避免窗口装饰造成坐标偏移。
@@ -380,15 +509,17 @@ class CalibrationOverlay:
         self.win.bind("<Escape>", lambda _e: self.cancel())
         self.win.focus_force()
 
-        panel = tk.Frame(self.win, bg=BG_SUBCARD)
+        panel = tk.Frame(self.win, bg=BG_SUBCARD, padx=6, pady=4)
         panel.place(x=10, y=10)
-        tk.Button(panel, text="保存", command=self.save, bg=ACCENT, fg="white", relief="flat").pack(side="left", padx=4, pady=4)
-        tk.Button(panel, text="取消", command=self.cancel, bg=BTN_DANGER, fg="white", relief="flat").pack(side="left", padx=4, pady=4)
+        toolbar = tk.Frame(panel, bg=BG_SUBCARD)
+        toolbar.pack(fill="x")
+        button(toolbar, "保存  ·  Enter", self.save, "Primary.TButton").pack(side="left", padx=(0, 4))
+        button(toolbar, "取消  ·  Esc", self.cancel).pack(side="left")
+        label(toolbar, item_label, bold=True).pack(side="left", padx=(8, 0))
         if self._is_pull_new_experiment_scroll_item():
-            tk.Label(panel, text="向下滚动距离:", fg=FG_MAIN, bg=BG_SUBCARD).pack(side="left", padx=(8, 4))
-            entry = tk.Entry(panel, textvariable=self.scroll_distance_var, width=6)
+            label(toolbar, "向下滚动距离：", size=9).pack(side="left", padx=(8, 4))
+            entry = tk.Entry(toolbar, textvariable=self.scroll_distance_var, width=6)
             entry.pack(side="left", padx=(0, 6))
-            tk.Label(panel, text="预览调试请按 F11", fg=FG_MAIN, bg=BG_SUBCARD).pack(side="left", padx=(4, 6))
             # 打开时默认聚焦到输入框，便于直接录入距离。
             entry.focus_set()
         if self.item_key == "like_pool":
@@ -399,14 +530,14 @@ class CalibrationOverlay:
                 rw0 = 0.14
             rw0 = max(0.05, min(0.45, rw0))
             self.ring_width_var = tk.DoubleVar(value=rw0)
-            tk.Label(panel, text="环宽比例:", fg=FG_MAIN, bg=BG_SUBCARD).pack(side="left", padx=(8, 4))
+            label(toolbar, "环宽比例：", size=9).pack(side="left", padx=(8, 4))
             tk.Scale(
-                panel,
+                toolbar,
                 from_=0.05,
                 to=0.45,
                 resolution=0.01,
                 orient="horizontal",
-                length=200,
+                length=min(160, max(80, width // 5)),
                 variable=self.ring_width_var,
                 command=lambda _v: self.redraw(),
                 bg=BG_SUBCARD,
@@ -414,7 +545,10 @@ class CalibrationOverlay:
                 highlightthickness=0,
             ).pack(side="left", padx=(0, 8))
         if self._is_like_item():
-            tip_text = "左键点击/拖动圆点"
+            if self._like_x_lock is not None:
+                tip_text = f"横坐标已与{self._like_x_source_label}对齐，只需上下点选"
+            else:
+                tip_text = "左键点击/拖动圆点"
         elif self._is_use_gel_confirm_item():
             tip_text = "左键点击/拖动圆点，定位凝胶确认按钮"
         elif self._is_pull_new_experiment_scroll_item():
@@ -428,13 +562,15 @@ class CalibrationOverlay:
         elif self._bar_lock is not None:
             # 女/男条：禁止改宽高与水平位置，避免与敏感条采样区域不一致。
             tip_text = "左键拖动整框上下平移（宽/高/横坐标与敏感进度条一致）"
+        elif self._shared_button_lock:
+            source_label = "开始按钮" if self._shared_button_source == "start" else "再来一次按钮"
+            tip_text = f"已复用{source_label}坐标，确认画面后按回车截图"
         else:
             tip_text = "左键拖动/缩放"
         if self._placed_from_reference:
             tip_text = f"{tip_text}。{layout_adapt_note(width, height)}"
-        tk.Label(panel, text=f"正在标定：{item_label}（{tip_text}）", fg=FG_MAIN, bg=BG_SUBCARD).pack(
-            side="left", padx=6
-        )
+        label(panel, tip_text, size=9, fg=FG_MUTED, justify="left",
+              wraplength=max(1, width - 36)).pack(anchor="w", pady=(3, 0))
         # 避免标定操作面板遮挡目标框（特别是左上角小目标，如“实验选定标志”）。
         # 若默认左上角面板与标定框重叠，则自动挪到窗口底部。
         panel.update_idletasks()
@@ -463,6 +599,7 @@ class CalibrationOverlay:
         # 画布创建在后，可能遮住上方面板；显式提升面板层级确保输入控件可见可点。
         panel.lift()
 
+        self.state.calibration_active = True
         self.state.manual_pause = True
         self.state.set_status(f"标定中: {item_label}")
 
@@ -615,6 +752,8 @@ class CalibrationOverlay:
         if self._is_point_mode_item():
             # 圆点模式只需约束单点坐标，避免越界到游戏窗口外。
             px, py = self.point
+            if self._like_x_lock is not None:
+                px = int(self._like_x_lock)
             px = max(0, min(self.game_width - 1, px))
             py = max(0, min(self.game_height - 1, py))
             self.point = [px, py]
@@ -632,6 +771,15 @@ class CalibrationOverlay:
             self.rect = [x1, y1, x2, y2]
             return
 
+        if self._shared_button_lock:
+            x1, y1, x2, y2 = self.rect
+            x1 = max(0, min(self.game_width - 2, x1))
+            y1 = max(0, min(self.game_height - 2, y1))
+            x2 = max(x1 + 2, min(self.game_width, x2))
+            y2 = max(y1 + 2, min(self.game_height, y2))
+            self.rect = [x1, y1, x2, y2]
+            return
+
         x1, y1, x2, y2 = self.rect
         x1 = max(0, min(self.game_width - 2, x1))
         y1 = max(0, min(self.game_height - 2, y1))
@@ -645,6 +793,9 @@ class CalibrationOverlay:
 
     def get_drag_mode(self, x, y):
         x1, y1, x2, y2 = self.rect
+        if self._shared_button_lock:
+            return None
+
         if self._bar_lock is not None:
             # 仅允许框内拖动整体上下平移，不提供边角缩放（尺寸由敏感条决定）。
             if x1 <= x <= x2 and y1 <= y <= y2:
@@ -738,7 +889,12 @@ class CalibrationOverlay:
 
     def on_motion(self, event):
         if self._is_point_mode_item():
-            self.canvas.configure(cursor="crosshair")
+            cursor = "sb_v_double_arrow" if self._like_x_lock is not None else "crosshair"
+            self.canvas.configure(cursor=cursor)
+            return
+
+        if self._shared_button_lock:
+            self.canvas.configure(cursor="arrow")
             return
 
         if self._bar_lock is not None:
@@ -817,6 +973,9 @@ class CalibrationOverlay:
             ny = py / self.game_height
             norm = [nx, ny, nx, ny]
         self.config["calibration_rects"][self.item_key] = norm
+        self._sync_start_finish_shared_rect(norm)
+        if self._is_like_item():
+            self._sync_like_column_x(norm[0])
 
         # 赞池：同步保存环宽比例（无模板截图）。
         if self.item_key == "like_pool":
@@ -946,40 +1105,17 @@ class CalibrationOverlay:
 
         self.config["calibration_done"][self.item_key] = True
         self.config_store.save()
-        if self._is_pull_new_experiment_scroll_item():
-            # 按需求：标定确认（回车/保存）后，延迟 1 秒重播一遍滚轮动作。
-            action = self.config.get("pull_new_experiment_scroll_action", {})
-            ax = action.get("x", 0.5)
-            ay = action.get("y", 0.5)
-            try:
-                distance = max(0.0, float(action.get("distance_down", action.get("distance", 0))))
-            except Exception:
-                distance = 0.0
-            # 先关闭标定层，避免覆盖鼠标坐标与滚轮回放。
-            if self.is_open():
-                self.win.withdraw()
-                self.win.update_idletasks()
-                self.win.update()
-            sleep(1.0)
-            abs_x = int(self.game_left + ax * self.game_width)
-            abs_y = int(self.game_top + ay * self.game_height)
-            pyautogui.moveTo(abs_x, abs_y)
-            # 新比例：1档=10滚轮单位，支持小数档位（如 8.5 -> 85 单位）。
-            total_units = max(0, int(round(distance * 10.0)))
-            full_steps = total_units // 10
-            remain_units = total_units % 10
-            for _ in range(full_steps):
-                pyautogui.scroll(-10)
-                # 提速 2 倍：每步滚动间隔由 10ms 降到 5ms。
-                sleep(0.005)
-            if remain_units > 0:
-                pyautogui.scroll(-remain_units)
+        save_layout_profile_from_config(self.config, self.game_width, self.game_height)
+        self.layout.reload()
         # 标定完成后不自动恢复，等待用户点“继续运行”再进入自动流程。
         self.state.calibration_updated = True
         self.state.manual_pause = True
         self.state.set_status(f"已应用标定: {self.item_label}（等待继续运行）")
         self.win.destroy()
         self.win = None
+        self.state.calibration_active = False
+        if self._is_pull_new_experiment_scroll_item() and self.replay_scroll is not None:
+            self.replay_scroll()
 
     def cancel(self):
         # 不强制恢复 manual_pause：
@@ -989,6 +1125,7 @@ class CalibrationOverlay:
         if self.is_open():
             self.win.destroy()
         self.win = None
+        self.state.calibration_active = False
 
 
 class AllCalibrationOverlay:
@@ -999,6 +1136,7 @@ class AllCalibrationOverlay:
         self.config_store = config_store
         self.state = state
         self.window_service = window_service
+        self.layout = LayoutAdapter(window_service)
         self.win = None
         self.canvas = None
 
@@ -1012,7 +1150,7 @@ class AllCalibrationOverlay:
     def open(self):
         if self.is_open():
             return
-        left, top, width, height = self.window_service.get_window_region()
+        left, top, width, height = self.window_service.get_visible_game_region()
         self.win = tk.Toplevel(self.root)
         self.win.title("all-calibration-debug")
         self.win.overrideredirect(True)
@@ -1063,17 +1201,16 @@ class AllCalibrationOverlay:
     def redraw(self):
         if not self.is_open():
             return
-        left, top, width, height = self.window_service.get_window_region()
+        left, top, width, height = self.window_service.get_visible_game_region()
         self.win.geometry(f"{width}x{height}+{left}+{top}")
         self.canvas.delete("all")
         done_map = self.config.get("calibration_done", {})
-        rects = self.config.get("calibration_rects", {})
         selected_keys = list(getattr(self.state, "calibration_overlay_selected_keys", []))
         selected_set = set(selected_keys)
         for key, label in CALIBRATION_ITEMS:
             if selected_set and key not in selected_set:
                 continue
-            rect = rects.get(key)
+            rect = self.layout.rect(key, width, height) or self.config.get("calibration_rects", {}).get(key)
             if (not isinstance(rect, list)) or len(rect) != 4:
                 continue
             x1 = int(rect[0] * width)
@@ -1093,7 +1230,7 @@ class AllCalibrationOverlay:
             self._draw_label_outside([x1, y1, x2, y2], label, color)
         # 实验卡片点位（若存在）附加绘制
         if (not selected_set) or ("experiment_switch" in selected_set):
-            exp_points = self.config.get("experiment_points", [])
+            exp_points = self.layout.points("experiment_points", width, height)
             for idx, p in enumerate(exp_points, start=1):
                 if isinstance(p, list) and len(p) == 2:
                     px = int(p[0] * width)
@@ -1102,7 +1239,7 @@ class AllCalibrationOverlay:
                     self.canvas.create_text(px + 8, py - 10, anchor="nw", text=str(idx), fill="#f59e0b")
         # 身体部位点位（若存在）附加绘制
         if (not selected_set) or ("body_part_switch" in selected_set):
-            part_points = self.config.get("body_part_points", [])
+            part_points = self.layout.points("body_part_points", width, height)
             for idx, p in enumerate(part_points, start=1):
                 if isinstance(p, list) and len(p) == 2:
                     px = int(p[0] * width)
@@ -1111,100 +1248,32 @@ class AllCalibrationOverlay:
                     self.canvas.create_text(px + 8, py - 10, anchor="nw", text=str(idx), fill="#38bdf8")
 
 
-def launch_floating_window(config_store, state, window_service):
-    """悬浮窗入口：二级菜单逐项标定 + 颜色状态。"""
-
+def launch_floating_window(config_store, state, window_service, replay_scroll=None):
+    """Run the floating console on the Tk thread."""
     root = tk.Tk()
-    root.title("autoFDX 悬浮窗")
-    # 根据屏幕自适应窗口宽度（收紧版）：
-    # 在当前两列紧凑布局下，整体宽度可适当下调，减少横向占位。
+    root.title("autoFDX 悬浮控制台")
+    root.withdraw()
     screen_w = root.winfo_screenwidth()
     screen_h = root.winfo_screenheight()
-    default_win_w = min(780, max(620, screen_w - 200))
-    default_win_h_collapsed = 200
-    min_win_w = 460
-    min_win_h = 180
-    saved_size = config_store.data.get("ui_window_size", [default_win_w, default_win_h_collapsed])
-    if not isinstance(saved_size, list) or len(saved_size) != 2:
-        saved_size = [default_win_w, default_win_h_collapsed]
-    try:
-        win_w = int(saved_size[0])
-        saved_h = int(saved_size[1])
-    except Exception:
-        win_w = default_win_w
-        saved_h = default_win_h_collapsed
-    win_w = max(min_win_w, min(max(screen_w, min_win_w), win_w))
-    saved_pos = config_store.data.get("ui_window_pos", [20, 20])
-    if not isinstance(saved_pos, list) or len(saved_pos) != 2:
-        saved_pos = [20, 20]
-    win_x = int(saved_pos[0])
-    win_y = int(saved_pos[1])
-    saved_expanded_size = config_store.data.get("ui_window_expanded_size", [win_w, 500])
-    if not isinstance(saved_expanded_size, list) or len(saved_expanded_size) != 2:
-        saved_expanded_size = [win_w, 500]
-    try:
-        saved_expanded_h = int(saved_expanded_size[1])
-    except Exception:
-        saved_expanded_h = 500
-    # 状态与控件布局收紧后，折叠态先给保守高度，启动后再按内容收紧（fit_collapsed_height）。
-    win_h_expanded = max(320, saved_expanded_h)
-    win_h_collapsed = max(min_win_h, saved_h)
-    # 标定子菜单已展开时，若同时展开「设置」面板，在固定展开高度上追加的像素（避免内容被裁切）。
-    win_h_settings_extra = 200
 
-    def clamp_window_pos(req_h, px, py):
-        """将窗口左上角约束在当前屏幕工作区内，保证整块窗口可见（含多显示器保存坐标拉回主屏）。"""
-        cx = max(0, min(max(0, screen_w - win_w), int(px)))
-        cy = max(0, min(max(0, screen_h - req_h), int(py)))
-        return cx, cy
+    def saved_pair(key, fallback):
+        try:
+            x, y = config_store.data.get(key, fallback)
+            return int(x), int(y)
+        except (TypeError, ValueError, OverflowError):
+            return fallback
 
-    # 启动时边界约束：必须用「屏幕尺寸 - 窗口宽高」，否则窗口会整体落到屏幕外（多显示器/历史坐标常见）。
-    # 旧逻辑用 screen_h-140 未计入窗口高度，易导致底边超出可视区甚至完全看不到。
-    win_x, win_y = clamp_window_pos(win_h_collapsed, win_x, win_y)
-    root.geometry(f"{win_w}x{win_h_collapsed}+{win_x}+{win_y}")
-    # 使用内嵌窗口控制按钮，隐藏系统边框与标题栏。
+    win_w, win_h_collapsed = saved_pair("ui_window_size", (560, 190))
+    _, win_h_expanded = saved_pair("ui_window_expanded_size", (win_w, 530))
+    win_x, win_y = saved_pair("ui_window_pos", (20, 20))
+    # ConfigStore still accepts saved sizes from previous versions.
+    min_win_w = min(460, screen_w)
+    win_w = max(min_win_w, min(screen_w, win_w))
     root.overrideredirect(True)
     root.attributes("-topmost", True)
-    root.resizable(True, True)
-    root.minsize(min_win_w, min_win_h)
     root.configure(bg=BG_APP)
-    like_chk_style = ttk.Style(root)
-    # 优先使用 Windows 主题，按钮外观更接近圆角。
-    if "vista" in like_chk_style.theme_names():
-        like_chk_style.theme_use("vista")
-    # padding 左右/上下尽量对称，便于指示器与文字在控件内垂直方向视觉居中。
-    like_chk_style.configure(
-        "Like.Big.TCheckbutton",
-        font=("Microsoft YaHei UI", 10),
-        indicatorsize=24,
-        padding=(8, 6),
-        background=BG_CARD,
-        foreground=FG_MAIN,
-    )
-    like_chk_style.map(
-        "Like.Big.TCheckbutton",
-        background=[("active", BG_CARD), ("disabled", BG_CARD), ("!disabled", BG_CARD)],
-        foreground=[("disabled", FG_MUTED), ("!disabled", FG_MAIN)],
-    )
-    # 标题栏内勾选框：背景与 HEADER_BAR_BG 一致，避免色块割裂
-    like_chk_style.configure(
-        "Like.Header.TCheckbutton",
-        font=("Microsoft YaHei UI", 10),
-        indicatorsize=22,
-        padding=(6, 5),
-        background=HEADER_BAR_BG,
-        foreground=FG_MAIN,
-    )
-    like_chk_style.map(
-        "Like.Header.TCheckbutton",
-        background=[("active", HEADER_BAR_BG), ("disabled", HEADER_BAR_BG), ("!disabled", HEADER_BAR_BG)],
-        foreground=[("disabled", FG_MUTED), ("!disabled", FG_MAIN)],
-    )
+    install_theme(root)
 
-    status_var = tk.StringVar(value="流程: init")
-    init_run_text = "已暂停" if state.manual_pause else "运行中"
-    run_var = tk.StringVar(value=init_run_text)
-    status_line_var = tk.StringVar(value=f"流程: init  |  页面: —  |  状态: {init_run_text}")
     like_enabled_var = tk.BooleanVar(value=bool(config_store.data.get("like_enabled", True)))
     like_force_next_var = tk.BooleanVar(value=bool(config_store.data.get("like_force_next", False)))
     experiment_switch_enabled_var = tk.BooleanVar(value=bool(config_store.data.get("experiment_switch_enabled", False)))
@@ -1213,232 +1282,142 @@ def launch_floating_window(config_store, state, window_service):
     auto_refill_stamina_var = tk.BooleanVar(value=bool(config_store.data.get("auto_refill_stamina_enabled", False)))
     # True=Beta 通道（含 GitHub 预发布）；False=仅正式版 Release。
     update_beta_var = tk.BooleanVar(value=(config_store.data.get("update_channel", "release") == "beta"))
-    overlay = CalibrationOverlay(root, config_store, state, window_service)
+    overlay = CalibrationOverlay(root, config_store, state, window_service, replay_scroll=replay_scroll)
     all_overlay = AllCalibrationOverlay(root, config_store, state, window_service)
     selector_win = None
     selector_vars = {}
-    calib_buttons = {}
-    label_map = {k: t for k, t in CALIBRATION_ITEMS}
     save_pos_after_id = None
     is_pinned_topmost = True
-    # 「检查更新 / 下载更新」防重复点击。
     update_check_busy = False
-    drag_start_x = 0
-    drag_start_y = 0
-    resize_start_x = 0
-    resize_start_y = 0
-    resize_start_w = win_w
-    resize_start_h = win_h_collapsed
-    status_text_label = None
-    layout_column_count = 0
-    overlay_last_applied = None
+    title_drag = (0, 0)
+    resize_origin = (0, 0, 0, 0)
+    last_overlay_raise = float("-inf")
+    last_pause_click = float("-inf")
+    handled_resume = None
 
     def persist_window_pos():
-        nonlocal win_w, win_h_collapsed, win_h_expanded
-        try:
-            if root.winfo_exists() == 0:
-                return
-        except tk.TclError:
-            return
-        width = max(min_win_w, int(root.winfo_width()))
-        height = max(min_win_h, int(win_h_collapsed))
-        pos = [int(root.winfo_x()), int(root.winfo_y())]
-        size = [width, height]
-        expanded_size = [width, max(320, int(win_h_expanded))]
-        changed = False
-        if config_store.data.get("ui_window_pos") != pos:
-            config_store.data["ui_window_pos"] = pos
-            changed = True
-        if config_store.data.get("ui_window_size") != size:
-            config_store.data["ui_window_size"] = size
-            changed = True
-        if config_store.data.get("ui_window_expanded_size") != expanded_size:
-            config_store.data["ui_window_expanded_size"] = expanded_size
-            changed = True
-        if changed:
+        nonlocal save_pos_after_id
+        save_pos_after_id = None
+        preferences = {
+            "ui_window_pos": [root.winfo_x(), root.winfo_y()],
+            "ui_window_size": [win_w, win_h_collapsed],
+            "ui_window_expanded_size": [win_w, win_h_expanded],
+        }
+        if any(config_store.data.get(key) != value for key, value in preferences.items()):
+            config_store.data.update(preferences)
             config_store.save()
 
-    def schedule_persist_window_pos():
+    def on_root_configure(event):
         nonlocal save_pos_after_id
+        if event.widget is not root:
+            return
         if save_pos_after_id is not None:
             root.after_cancel(save_pos_after_id)
-        # 防抖保存，避免拖动窗口时频繁写文件。
         save_pos_after_id = root.after(250, persist_window_pos)
 
-    def on_root_configure(event):
-        nonlocal win_w
-        if event.widget is root:
-            width = int(root.winfo_width())
-            if width >= min_win_w:
-                win_w = width
-            try:
-                if status_text_label is not None:
-                    wrap_px = max(200, int(width - 16 - _right_col_minsize - 24))
-                    status_text_label.configure(wraplength=wrap_px)
-            except Exception:
-                pass
-            try:
-                refresh_responsive_layout(width, int(root.winfo_height()))
-            except NameError:
-                pass
-            schedule_persist_window_pos()
+    def set_geometry(width, height, x, y):
+        x = max(0, min(screen_w - width, x))
+        y = max(0, min(screen_h - height, y))
+        root.geometry(f"{width}x{height}+{x}+{y}")
 
     def on_title_press(event):
-        nonlocal drag_start_x, drag_start_y
-        drag_start_x = event.x_root
-        drag_start_y = event.y_root
+        nonlocal title_drag
+        title_drag = (event.x_root - root.winfo_x(), event.y_root - root.winfo_y())
 
     def on_title_drag(event):
-        # 固定状态下不允许拖动，避免误移动影响匹配与点击区域。
-        if is_pinned_topmost:
-            return
-        dx = event.x_root - drag_start_x
-        dy = event.y_root - drag_start_y
-        new_x = int(root.winfo_x() + dx)
-        new_y = int(root.winfo_y() + dy)
-        root.geometry(f"{win_w}x{root.winfo_height()}+{new_x}+{new_y}")
-        on_title_press(event)
+        if not is_pinned_topmost:
+            dx, dy = title_drag
+            set_geometry(win_w, root.winfo_height(), event.x_root - dx, event.y_root - dy)
 
     def on_resize_press(event):
-        nonlocal resize_start_x, resize_start_y, resize_start_w, resize_start_h
-        resize_start_x = event.x_root
-        resize_start_y = event.y_root
-        resize_start_w = int(root.winfo_width())
-        resize_start_h = int(root.winfo_height())
+        nonlocal resize_origin
+        resize_origin = (event.x_root, event.y_root, root.winfo_width(), root.winfo_height())
 
-    def on_resize_drag(event, resize_width=True, resize_height=True):
+    def min_height():
+        drawer_height = max(165, round(155 * root.winfo_fpixels("1p"))) if view.page else 0
+        return min(screen_h, view.compact_height() + drawer_height)
+
+    def on_resize_drag(event, resize_width=True):
         nonlocal win_w, win_h_collapsed, win_h_expanded
-        dx = event.x_root - resize_start_x
-        dy = event.y_root - resize_start_y
-        new_w = max(min_win_w, resize_start_w + dx) if resize_width else resize_start_w
-        new_h = max(min_win_h, resize_start_h + dy) if resize_height else resize_start_h
-        max_w = max(min_win_w, screen_w - int(root.winfo_x()))
-        max_h = max(min_win_h, screen_h - int(root.winfo_y()))
-        new_w = min(new_w, max_w)
-        new_h = min(new_h, max_h)
-        win_w = int(new_w)
-        try:
-            if submenu_host.winfo_ismapped():
-                win_h_expanded = int(new_h)
-            else:
-                win_h_collapsed = int(new_h)
-        except Exception:
-            win_h_collapsed = int(new_h)
-        root.geometry(f"{int(new_w)}x{int(new_h)}+{int(root.winfo_x())}+{int(root.winfo_y())}")
-        try:
-            refresh_responsive_layout(int(new_w), int(new_h))
-        except NameError:
-            pass
-        schedule_persist_window_pos()
-
-    def refresh_pin_button():
-        # 固定按钮：控制是否保持置顶固定显示。
-        if is_pinned_topmost:
-            btn_win_pin.set_text("固定中")
+        x, y, width, height = resize_origin
+        left, top = root.winfo_x(), root.winfo_y()
+        if resize_width:
+            win_w = max(min_win_w, min(screen_w - left, width + event.x_root - x))
+        new_h = max(min_height(), min(screen_h - top, height + event.y_root - y))
+        if view.page:
+            win_h_expanded = new_h
         else:
-            btn_win_pin.set_text("固定")
+            win_h_collapsed = new_h
+        set_geometry(win_w, new_h, left, top)
+
+    def show_page(page, *, position=None):
+        view.show_page(page)
+        height = win_h_expanded if page else win_h_collapsed
+        x, y = position if position is not None else (root.winfo_x(), root.winfo_y())
+        root.minsize(min_win_w, min_height())
+        set_geometry(win_w, min(screen_h, max(min_height(), height)), x, y)
+
+    def toggle_page(page):
+        show_page(None if view.page == page else page)
+
+    def on_escape(_event):
+        if view.page is not None:
+            page_button = view.calibration_button if view.page == "calibration" else view.settings_button
+            show_page(None)
+            page_button.focus_set()
 
     def on_toggle_pin():
         nonlocal is_pinned_topmost
         is_pinned_topmost = not is_pinned_topmost
         apply_overlay_mode(force=True)
-        refresh_pin_button()
+        view.set_pin(is_pinned_topmost)
 
     def apply_overlay_mode(force=False):
-        """
-        DX Overlay（实验）实现：
-        - 通过 Win32 扩展样式强化悬浮层级（layered/toolwindow/no-redirection）；
-        - 使用 SetWindowPos + NOACTIVATE 降低抢焦点概率；
-        - 失败时回退到常规 topmost 设置。
-        """
-        nonlocal overlay_last_applied
-        enabled = bool(overlay_dx_var.get())
-        desired_state = (enabled, is_pinned_topmost)
-        if (not force) and overlay_last_applied == desired_state:
-            return
-
-        try:
-            if root.winfo_exists() == 0:
-                return
-            root.update_idletasks()
-            hwnd = int(root.winfo_id())
-            user32 = ctypes.windll.user32
-
-            GWL_EXSTYLE = -20
-            WS_EX_TOOLWINDOW = 0x00000080
-            WS_EX_LAYERED = 0x00080000
-            WS_EX_NOREDIRECTIONBITMAP = 0x00200000
-            HWND_TOPMOST = -1
-            HWND_NOTOPMOST = -2
-            SWP_NOMOVE = 0x0002
-            SWP_NOSIZE = 0x0001
-            SWP_NOACTIVATE = 0x0010
-            SWP_FRAMECHANGED = 0x0020
-            LWA_ALPHA = 0x00000002
-
-            exstyle = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            if enabled:
-                exstyle |= WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP
-            else:
-                # 关闭全屏兼容时移除分层相关标志，避免未分层却调用 SetLayeredWindowAttributes 导致显示异常
-                exstyle &= ~(WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TOOLWINDOW)
-            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, exstyle)
-
-            # SetLayeredWindowAttributes 仅在窗口带 WS_EX_LAYERED 时合法；否则部分环境下会导致客户区不可见或调用失败。
-            if enabled:
-                user32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)
-
-            top_hwnd = HWND_TOPMOST if is_pinned_topmost else HWND_NOTOPMOST
-            user32.SetWindowPos(
-                hwnd,
-                top_hwnd,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            )
+        nonlocal last_overlay_raise
+        if force:
             root.attributes("-topmost", is_pinned_topmost)
-            overlay_last_applied = desired_state
-        except Exception:
-            # 回退常规模式，保证功能可用。
-            root.attributes("-topmost", is_pinned_topmost)
-            overlay_last_applied = desired_state
-
-    def pause_button_text():
-        # 约定：暂停中显示“继续”，运行中显示“暂停”。
-        return "继续" if state.manual_pause else "暂停"
-
-    def _flow_text_for_status_line():
-        """
-        流程状态单行展示。单高潮等模式会频繁写入较长 current_status；
-        过长时截断并加省略号，避免状态 Label 换行过多把主按钮区挤出可视区域或挤没右侧勾选列。
-        """
-        s = str(state.current_status).replace("\n", " ").strip()
-        max_len = 72
-        if len(s) <= max_len:
-            return s
-        return s[: max_len - 1] + "…"
-
-    def _scene_text_for_status_line():
-        return str(getattr(state, "scene_label", "—") or "—").replace("\n", " ").strip()
+            set_overlay_z_order(root, is_pinned_topmost)
+            last_overlay_raise = monotonic()
+        elif (overlay_dx_var.get() and is_pinned_topmost and not overlay.is_open()
+              and not all_overlay.is_open() and selector_win is None
+              and not any(isinstance(child, tk.Toplevel) and child.winfo_viewable()
+                          for child in root.winfo_children())
+              and monotonic() - last_overlay_raise >= 1.0):
+            set_overlay_z_order(root, True)
+            last_overlay_raise = monotonic()
 
     def apply_pause_ui_text():
-        run_var.set("已暂停" if state.manual_pause else "运行中")
-        btn_pause.set_text(pause_button_text())
-        # 继续=绿色，暂停=红色，便于一眼识别当前可执行动作。
-        if state.manual_pause:
-            btn_pause.set_style(normal_bg=BTN_SUCCESS, hover_bg="#2f8f4a", fg="white")
-        else:
-            btn_pause.set_style(normal_bg=BTN_DANGER, hover_bg="#dc2626", fg="white")
-        status_line_var.set(
-            f"流程: {_flow_text_for_status_line()}  |  页面: {_scene_text_for_status_line()}  |  状态: {run_var.get()}"
+        view.set_status(
+            state.manual_pause,
+            " ".join(str(state.current_status).split()) if state.current_status != "init" else "等待开始",
+            " ".join(str(getattr(state, "scene_label", "—") or "—").split()),
         )
 
     def toggle_pause():
-        # 从“暂停->继续”前，先校验“实验切换”所需标定是否齐全。
-        # 这样可确保开启实验切换后，不会在缺少关键点位时误运行。
-        if state.manual_pause and experiment_switch_enabled_var.get() and (not single_cum_mode_enabled_var.get()):
+        nonlocal last_pause_click
+        now = monotonic()
+        # 停止不能被防抖挡住；只防止双击急停后立刻恢复。
+        if state.manual_pause and now - last_pause_click < 0.25:
+            return
+        last_pause_click = now
+        if not state.manual_pause or state.resume_requested is not None:
+            state.emergency_pause("手动急停")
+            apply_pause_ui_text()
+        elif state.calibration_active or state.pending_calibration is not None:
+            state.set_status("请先保存或取消正在进行的标定")
+            apply_pause_ui_text()
+        else:
+            request = state.request_resume("按钮")
+            if request is not None:
+                resume_run(request)
+
+    def resume_run(request, tries=4):
+        nonlocal handled_resume
+        if request is not state.resume_requested:
+            return
+        handled_resume = request
+        if (config_store.data.get("experiment_switch_enabled")
+                and not config_store.data.get("single_cum_mode_enabled")):
             missing = []
             done_map = config_store.data.get("calibration_done", {})
             required = [
@@ -1456,23 +1435,29 @@ def launch_floating_window(config_store, state, window_service):
                 missing.append("身体部位")
 
             if missing:
-                state.manual_pause = True
-                state.set_status(f"实验切换缺少标定: {'、'.join(missing)}")
+                state.finish_resume(request, f"实验切换缺少标定: {'、'.join(missing)}", success=False)
                 apply_pause_ui_text()
                 return
-
-        was_paused = state.manual_pause
-        state.manual_pause = not state.manual_pause
-        if state.manual_pause:
-            state.set_status("手动暂停")
+        if tries == 4:
+            collapse_expanded_subpanels()
+        try:
+            active = window_service.activate_game()
+        except Exception as exc:
+            if not isinstance(exc, RuntimeError):
+                logging.exception("Cannot activate game window")
+            reason = str(exc) if isinstance(exc, RuntimeError) else "无法切回游戏，请 Alt+Tab 后按 F1 继续"
+            state.finish_resume(request, reason, success=False)
+            apply_pause_ui_text()
+            return
+        if not active and tries > 1:
+            root.after(45, lambda: resume_run(request, tries - 1))
+            return
+        if active:
+            msg = "使用新标定运行中" if state.calibration_updated else "继续运行"
+            if state.finish_resume(request, msg, success=True) and request[0] == "F1":
+                log(C.HK002, action="resume")
         else:
-            # 点击继续运行时，清除“新标定待应用”标记；运行逻辑会直接使用最新配置。
-            if state.calibration_updated:
-                state.calibration_updated = False
-                state.set_status("使用新标定运行中")
-            # 从暂停恢复为运行：收起子页面，降低对游戏画面模板匹配的干扰。
-            if was_paused:
-                collapse_expanded_subpanels()
+            state.finish_resume(request, "未能切回游戏；请 Alt+Tab 切到游戏后按 F1 继续", success=False)
         apply_pause_ui_text()
 
     def on_exit():
@@ -1485,6 +1470,8 @@ def launch_floating_window(config_store, state, window_service):
         if selector_win is not None and selector_win.winfo_exists():
             selector_win.destroy()
             selector_win = None
+        if save_pos_after_id is not None:
+            root.after_cancel(save_pos_after_id)
         persist_window_pos()
         # 先 quit 再 destroy，确保 mainloop 干净退出。
         root.quit()
@@ -1496,15 +1483,33 @@ def launch_floating_window(config_store, state, window_service):
             selector_win.destroy()
         selector_win = None
         selector_vars = {}
-        state.open_calibration_overlay_selector = False
         if reset_phase:
             state.calibration_overlay_phase = "idle"
             state.calibration_overlay_selected_keys = []
+
+    def close_preview():
+        all_overlay.close()
+        state.show_all_calibration_overlay = False
+        close_selector_window(reset_phase=True)
+        view.preview_button.configure(text="标定预览  ·  F12")
+
+    def toggle_preview():
+        if state.calibration_active or state.pending_calibration is not None:
+            state.set_status("请先保存或取消当前标定，再打开预览")
+            return
+        if state.show_all_calibration_overlay:
+            close_preview()
+            state.set_status("标定预览已关闭")
+            return
+        state.emergency_pause("选择要预览的标定项", focus=False)
+        state.calibration_overlay_phase = "await_selection"
+        open_selector_window()
 
     def open_selector_window():
         nonlocal selector_win, selector_vars
         if selector_win is not None and selector_win.winfo_exists():
             selector_win.lift()
+            selector_win.focus_force()
             return
 
         selector_vars = {}
@@ -1515,114 +1520,62 @@ def launch_floating_window(config_store, state, window_service):
         selector_win.configure(bg=BG_CARD)
         selector_win.resizable(False, False)
 
-        card = tk.Frame(selector_win, bg=BG_CARD, padx=10, pady=10)
+        card = tk.Frame(selector_win, bg=BG_CARD, padx=14, pady=12)
         card.pack(fill="both", expand=True)
-        tk.Label(
-            card,
-            text="选择要显示的标定项（F12下一次按下将显示所选项）",
-            bg=BG_CARD,
-            fg=FG_MAIN,
-            font=("Microsoft YaHei UI", 10, "bold"),
-        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        label(card, "选择要预览的标定项", size=13, bold=True).pack(anchor="w")
+        hint = label(card, "勾选后点「显示预览」，按 F12 关闭覆盖层。", fg=FG_MUTED)
+        hint.pack(anchor="w", pady=(3, 5))
 
-        col_count = 3
-        for i, (key, label) in enumerate(CALIBRATION_ITEMS):
-            var = tk.BooleanVar(value=(key in selected_now))
-            selector_vars[key] = var
-            chk = ttk.Checkbutton(card, text=label, variable=var, style="Like.Big.TCheckbutton")
-            chk.grid(row=1 + (i // col_count), column=i % col_count, sticky="nsew", padx=4, pady=3)
+        for title, keys in CALIBRATION_GROUPS:
+            label(card, title, size=9, bold=True, fg=FG_MUTED).pack(anchor="w", pady=(4, 1))
+            section = tk.Frame(card, bg=BG_CARD)
+            section.pack(fill="x")
+            for col in range(3):
+                section.columnconfigure(col, weight=1, uniform="preview")
+            for index, key in enumerate(keys):
+                var = selector_vars[key] = tk.BooleanVar(value=(key in selected_now))
+                chk = ttk.Checkbutton(section, text=CALIBRATION_LABELS[key], variable=var,
+                                      style="Dialog.TCheckbutton", cursor="hand2")
+                row, col = divmod(index, 3)
+                chk.grid(row=row, column=col, sticky="w")
 
         btn_row = tk.Frame(card, bg=BG_CARD)
-        btn_row.grid(row=1 + (len(CALIBRATION_ITEMS) // col_count) + 1, column=0, columnspan=3, sticky="e", pady=(10, 0))
+        btn_row.pack(fill="x", pady=(8, 0))
 
         def on_confirm():
             selected = [k for k, _ in CALIBRATION_ITEMS if selector_vars.get(k) and bool(selector_vars[k].get())]
+            if not selected:
+                hint.configure(text="请至少勾选一个标定项。")
+                return
             state.calibration_overlay_selected_keys = selected
-            if selected:
-                state.calibration_overlay_phase = "ready_to_show"
-                log(C.HK005, action="selected", n=len(selected))
-            else:
-                state.calibration_overlay_phase = "idle"
-                log(C.HK005, action="empty_cancel")
+            try:
+                all_overlay.open()
+            except Exception as exc:
+                all_overlay.close()
+                state.calibration_overlay_selected_keys = []
+                if not isinstance(exc, RuntimeError):
+                    logging.exception("Cannot open calibration preview")
+                reason = str(exc) if isinstance(exc, RuntimeError) else "请检查游戏窗口并使用无边框全屏"
+                hint.configure(text=f"无法预览：{reason}")
+                return
+            state.calibration_overlay_phase = "showing"
+            state.show_all_calibration_overlay = True
+            state.set_status("正在预览标定区域，再按 F12 关闭")
             close_selector_window(reset_phase=False)
+            view.preview_button.configure(text="关闭预览  ·  F12")
+            root.lift()
+            log(C.HK005, action="show", n=len(selected))
 
         def on_cancel():
             close_selector_window(reset_phase=True)
             log(C.HK005, action="cancel")
 
-        tk.Button(btn_row, text="取消", command=on_cancel, bg=BTN_DANGER, fg="white", relief="flat").pack(side="right", padx=(6, 0))
-        tk.Button(btn_row, text="确定", command=on_confirm, bg=ACCENT, fg="white", relief="flat").pack(side="right")
+        button(btn_row, "显示预览", on_confirm, "Primary.TButton").pack(side="right")
+        button(btn_row, "取消", on_cancel).pack(side="right", padx=(0, 6))
         selector_win.protocol("WM_DELETE_WINDOW", on_cancel)
-
-    # 设置面板容器：在下方 content_card 内实例化；此处先占位，避免高度同步函数在定义阶段引用未赋值。
-    settings_host = None
-
-    def _height_for_collapsed_shell():
-        """
-        折叠态目标高度：以当前内容 reqheight 为准。
-        若物理高度仍停留在「刚收起子面板」的展开高度，允许收矮（勿与 win_h_collapsed 取 max，否则会卡住）。
-        若已在折叠高度附近，则保留用户曾手动拉高的 win_h_collapsed。
-        """
-        root.update_idletasks()
-        content_h = max(min_win_h, int(root.winfo_reqheight()))
-        try:
-            cur_h = int(root.winfo_height())
-        except tk.TclError:
-            return content_h
-        if cur_h > content_h + 4:
-            return content_h
-        return max(content_h, int(win_h_collapsed))
-
-    def _apply_shell_height():
-        """
-        根据「标定子菜单 / 设置面板」展开状态同步主窗口高度。
-        - 未展开标定菜单时：用内容实际请求高度（含设置面板），避免底部留白。
-        - 展开标定菜单时：使用固定展开高度，若设置面板同时展开则额外加一截。
-        """
-        nonlocal win_h_collapsed
-        if settings_host is None:
-            return
-        try:
-            sub_open = submenu_host.winfo_ismapped()
-            set_open = settings_host.winfo_ismapped()
-        except tk.TclError:
-            return
-        settings_extra = win_h_settings_extra if (sub_open and set_open) else 0
-        if sub_open:
-            nh = max(win_h_expanded, 320 + settings_extra)
-        else:
-            nh = _height_for_collapsed_shell()
-            if not set_open:
-                win_h_collapsed = nh
-        cx, cy = clamp_window_pos(nh, root.winfo_x(), root.winfo_y())
-        root.geometry(f"{win_w}x{nh}+{cx}+{cy}")
-        try:
-            refresh_responsive_layout(win_w, nh)
-        except NameError:
-            pass
-
-    def toggle_settings():
-        """展开/收起「设置」子区域（勾选与全屏兼容等）。"""
-        if settings_host is None:
-            return
-        if settings_host.winfo_ismapped():
-            settings_host.pack_forget()
-        else:
-            settings_host.pack(fill="x", pady=(4, 0))
-        _apply_shell_height()
-        if not submenu_host.winfo_ismapped():
-            root.after(10, fit_collapsed_height)
-            root.after(50, fit_collapsed_height)
-
-    def toggle_submenu():
-        if submenu_host.winfo_ismapped():
-            submenu_host.pack_forget()
-        else:
-            submenu_host.pack(fill="both", expand=True, pady=(4, 0))
-        _apply_shell_height()
-        if not submenu_host.winfo_ismapped():
-            root.after(10, fit_collapsed_height)
-            root.after(50, fit_collapsed_height)
+        selector_win.bind("<Escape>", lambda _event: on_cancel())
+        selector_win.lift()
+        selector_win.focus_force()
 
     def trigger_item(item_key):
         # 女/男条依赖敏感条的宽高与水平位置，必须先完成敏感进度条标定。
@@ -1631,164 +1584,15 @@ def launch_floating_window(config_store, state, window_service):
             state.set_status("请先完成「敏感进度条」标定（女/男条将与其同宽同高并可上下平移）")
             log(C.CL001, reason="sensitive_required")
             return
+        close_preview()
+        state.emergency_pause(f"正在打开标定：{CALIBRATION_LABELS[item_key]}", focus=False)
+        state.calibration_active = True
         state.pending_calibration = item_key
-
-    def refresh_button_colors():
-        done_map = config_store.data.get("calibration_done", {})
-        sens_ok = bool(done_map.get("sensitive_progress_bar", False))
-        for key, _ in CALIBRATION_ITEMS:
-            btn = calib_buttons[key]
-            if done_map.get(key, False):
-                btn._normal_bg = BTN_SUCCESS
-                btn._hover_bg = "#2f8f4a"
-                btn.configure(bg=btn._normal_bg, fg="white", activebackground=btn._hover_bg)
-            else:
-                btn._normal_bg = BTN_DANGER
-                btn._hover_bg = "#dc2626"
-                btn.configure(bg=btn._normal_bg, fg="white", activebackground=btn._hover_bg)
-            # 未完成敏感条时禁止进入女/男条标定，避免与锁定规则冲突。
-            if key in ("bar_female", "bar_male"):
-                btn.configure(state=("normal" if sens_ok else "disabled"))
-
-    def style_button(btn, normal_bg=BTN_BG, hover_bg=BTN_HOVER):
-        btn._normal_bg = normal_bg
-        btn._hover_bg = hover_bg
-        btn.configure(
-            bg=btn._normal_bg,
-            fg=FG_MAIN,
-            activebackground=btn._hover_bg,
-            activeforeground=FG_MAIN,
-            relief="flat",
-            bd=0,
-            padx=8,
-            pady=6,
-            cursor="hand2",
-            font=("Microsoft YaHei UI", 10),
-        )
-        btn.bind("<Enter>", lambda _e: btn.configure(bg=btn._hover_bg))
-        btn.bind("<Leave>", lambda _e: btn.configure(bg=btn._normal_bg))
-
-    def create_round_button(
-        parent,
-        text,
-        command,
-        width,
-        height,
-        normal_bg=BTN_BG,
-        hover_bg=BTN_HOVER,
-        fg=FG_MAIN,
-        radius=12,
-        font=("Microsoft YaHei UI", 10),
-    ):
-        """Canvas 圆角按钮，避免系统主题导致白底与方角。"""
-        holder = tk.Frame(parent, bg=parent.cget("bg"))
-        btn_w = int(width)
-        btn_h = int(height)
-        font_obj = tkfont.Font(font=font)
-        canvas = tk.Canvas(holder, width=btn_w, height=btn_h, bg=parent.cget("bg"), highlightthickness=0, bd=0, cursor="hand2")
-        canvas.pack()
-        state = {"text": text, "normal_bg": normal_bg, "hover_bg": hover_bg, "fg": fg, "last_click_ts": 0.0}
-
-        def min_width_for_text(value=None):
-            value = state["text"] if value is None else value
-            return max(34, int(font_obj.measure(str(value))) + 28)
-
-        def _rounded_points(w, h, r):
-            return [
-                r,
-                0,
-                w - r,
-                0,
-                w,
-                0,
-                w,
-                r,
-                w,
-                h - r,
-                w,
-                h,
-                w - r,
-                h,
-                r,
-                h,
-                0,
-                h,
-                0,
-                h - r,
-                0,
-                r,
-                0,
-                0,
-            ]
-
-        def redraw(fill):
-            canvas.configure(width=btn_w, height=btn_h)
-            canvas.delete("all")
-            canvas.create_polygon(
-                _rounded_points(btn_w, btn_h, min(radius, btn_w // 2, btn_h // 2)),
-                smooth=True,
-                splinesteps=36,
-                fill=fill,
-                outline=fill,
-            )
-            canvas.create_text(btn_w // 2, btn_h // 2, text=state["text"], fill=state["fg"], font=font)
-
-        def set_text(new_text):
-            nonlocal btn_w
-            # 文案未变化时不重绘，避免 refresh 周期引发视觉抖动。
-            if state["text"] == new_text:
-                return
-            state["text"] = new_text
-            btn_w = max(btn_w, min_width_for_text())
-            redraw(state["normal_bg"])
-
-        def set_size(new_width=None, new_height=None):
-            nonlocal btn_w, btn_h
-            if new_width is not None:
-                btn_w = max(min_width_for_text(), int(new_width))
-            if new_height is not None:
-                btn_h = max(28, int(new_height))
-            redraw(state["normal_bg"])
-
-        def set_style(normal_bg=None, hover_bg=None, fg=None):
-            """动态更新按钮配色，用于状态按钮颜色切换。"""
-            if normal_bg is not None:
-                state["normal_bg"] = normal_bg
-            if hover_bg is not None:
-                state["hover_bg"] = hover_bg
-            if fg is not None:
-                state["fg"] = fg
-            redraw(state["normal_bg"])
-
-        def on_enter(_e):
-            redraw(state["hover_bg"])
-
-        def on_leave(_e):
-            redraw(state["normal_bg"])
-
-        def on_click(_e):
-            # 按钮点击防抖：抑制系统/鼠标抖动造成的重复触发。
-            now = monotonic()
-            if now - state["last_click_ts"] < 0.25:
-                return
-            state["last_click_ts"] = now
-            command()
-
-        canvas.bind("<Enter>", on_enter)
-        canvas.bind("<Leave>", on_leave)
-        canvas.bind("<Button-1>", on_click)
-        redraw(state["normal_bg"])
-        holder.set_text = set_text
-        holder.set_style = set_style
-        holder.set_size = set_size
-        holder.min_width = min_width_for_text
-        holder.current_width = lambda: btn_w
-        return holder
+        apply_pause_ui_text()
 
     def refresh_like_force_state():
         # 仅在启用点赞功能时允许「结束后强制点赞」勾选。
-        force_state = "normal" if like_enabled_var.get() else "disabled"
-        chk_like_force.configure(state=force_state)
+        view.force_like.state(["!disabled"] if like_enabled_var.get() else ["disabled"])
         if not like_enabled_var.get():
             like_force_next_var.set(False)
 
@@ -1865,7 +1669,7 @@ def launch_floating_window(config_store, state, window_service):
         config_store.save()
         apply_overlay_mode(force=True)
         if enabled:
-            state.set_status("已启用全屏模式兼容")
+            state.set_status("已启用无边框全屏兼容（需要保持置顶）")
         else:
             state.set_status("已切换常规悬浮模式")
 
@@ -1888,50 +1692,9 @@ def launch_floating_window(config_store, state, window_service):
         else:
             state.set_status("检查更新：已切换到正式版通道（Release）")
 
-    # 不再使用外层加粗描边框（用户反馈过宽）；内容区直接铺满根窗口。
-    frame = tk.Frame(root, padx=10, pady=8, bg=BG_APP)
-    frame.pack(fill="both", expand=True)
-
-    # 标题栏：单独一块深色背景，仅放标题 / 提示 / 窗口控制，与下方主内容区分界清晰
-    title_bar = tk.Frame(frame, bg=HEADER_BAR_BG, padx=8, pady=6)
-    title_bar.pack(fill="x", pady=(0, 0))
-    title_row = tk.Frame(title_bar, bg=HEADER_BAR_BG)
-    title_row.pack(fill="x")
-    lbl_title = tk.Label(
-        title_row, text="autoFDX 控制台", fg=FG_MAIN, bg=HEADER_BAR_BG, font=("Microsoft YaHei UI", 11, "bold")
-    )
-    lbl_f1_hint = tk.Label(
-        title_row,
-        text="“F1”键暂停",
-        fg=FG_MUTED,
-        bg=HEADER_BAR_BG,
-        font=("Microsoft YaHei UI", 9),
-    )
-    # 右侧仅保留固定/关闭；「检查更新」在左侧标题区，避免挤占原按钮位置。
-    win_btn_host = tk.Frame(title_row, bg=HEADER_BAR_BG)
-    btn_win_pin = create_round_button(
-        win_btn_host,
-        text="固定中",
-        command=on_toggle_pin,
-        width=100,
-        height=32,
-        normal_bg=BTN_BG,
-        hover_bg=BTN_HOVER,
-        radius=12,
-        font=("Microsoft YaHei UI", 10, "bold"),
-    )
-    btn_win_close = create_round_button(
-        win_btn_host,
-        text="✕",
-        command=on_exit,
-        width=42,
-        height=32,
-        normal_bg=BTN_DANGER,
-        hover_bg="#dc2626",
-        fg="white",
-        radius=12,
-        font=("Microsoft YaHei UI", 11, "bold"),
-    )
+    def set_update_activity(text):
+        btn_check_update.configure(text=text)
+        btn_check_update.state(["disabled"] if update_check_busy else ["!disabled"])
 
     def _start_download_and_apply(tag_name: str, repo: str):
         """
@@ -1942,7 +1705,7 @@ def launch_floating_window(config_store, state, window_service):
         if update_check_busy:
             return
         update_check_busy = True
-        btn_check_update.set_text("下载中…")
+        set_update_activity("下载中…")
 
         def dl_worker():
             inner, err = prepare_tag_source_folder(repo, tag_name, PROJECT_ROOT)
@@ -1951,7 +1714,7 @@ def launch_floating_window(config_store, state, window_service):
                 nonlocal update_check_busy
                 if err:
                     update_check_busy = False
-                    btn_check_update.set_text("检查更新")
+                    set_update_activity("检查更新")
                     messagebox.showerror("自动更新", err, parent=root)
                     return
                 msg = (
@@ -1962,7 +1725,7 @@ def launch_floating_window(config_store, state, window_service):
                 )
                 if not messagebox.askokcancel("确认更新", msg, parent=root):
                     update_check_busy = False
-                    btn_check_update.set_text("检查更新")
+                    set_update_activity("检查更新")
                     return
                 ok, reason = spawn_post_exit_apply(
                     source_inner=inner,
@@ -1971,7 +1734,7 @@ def launch_floating_window(config_store, state, window_service):
                 )
                 if not ok:
                     update_check_busy = False
-                    btn_check_update.set_text("检查更新")
+                    set_update_activity("检查更新")
                     messagebox.showerror("自动更新", reason, parent=root)
                     return
                 state.set_status("正在退出以应用更新…")
@@ -2086,18 +1849,15 @@ def launch_floating_window(config_store, state, window_service):
                 url = github_tree_url_for_tag(repo, tag)
             webbrowser.open(url)
 
-        b_install = tk.Button(btn_row, text="立即更新", command=do_install, cursor="hand2")
-        b_open = tk.Button(btn_row, text="在浏览器中打开", command=do_browser, cursor="hand2")
-        b_close = tk.Button(btn_row, text="关闭", command=close_top, cursor="hand2")
-        style_button(b_install, normal_bg=ACCENT, hover_bg="#1d4ed8")
-        b_install.configure(fg="white", activeforeground="white")
-        style_button(b_open)
-        style_button(b_close)
+        b_install = button(btn_row, "立即更新", do_install, "Primary.TButton")
+        b_open = button(btn_row, "在浏览器中打开", do_browser)
+        b_close = button(btn_row, "关闭", close_top)
         b_install.pack(side="left", padx=(0, 8))
         b_open.pack(side="left", padx=(0, 8))
         b_close.pack(side="right")
 
         top.protocol("WM_DELETE_WINDOW", close_top)
+        top.bind("<Escape>", lambda _event: close_top())
 
     def on_check_update():
         """按当前通道查询 GitHub Release（含说明）或回退 tag；新版本以独立窗口展示说明并可选更新。"""
@@ -2113,7 +1873,7 @@ def launch_floating_window(config_store, state, window_service):
             )
             return
         update_check_busy = True
-        btn_check_update.set_text("检查中…")
+        set_update_activity("检查中…")
         ch = config_store.data.get("update_channel", "release")
 
         def worker():
@@ -2122,7 +1882,7 @@ def launch_floating_window(config_store, state, window_service):
             def ui_done():
                 nonlocal update_check_busy
                 update_check_busy = False
-                btn_check_update.set_text("检查更新")
+                set_update_activity("检查更新")
                 if err:
                     messagebox.showerror("检查更新", err, parent=root)
                     return
@@ -2150,459 +1910,114 @@ def launch_floating_window(config_store, state, window_service):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    btn_check_update = create_round_button(
-        title_row,
-        text="检查更新",
-        command=on_check_update,
-        width=104,
-        height=32,
-        normal_bg=BTN_BG,
-        hover_bg=BTN_HOVER,
-        radius=12,
-        font=("Microsoft YaHei UI", 10, "bold"),
+    view = ControlPanel(
+        root, pause=toggle_pause, exit_app=on_exit, toggle_pin=on_toggle_pin, select_page=toggle_page,
+        trigger_item=trigger_item, force_like=on_like_force_next_toggle, force_like_var=like_force_next_var,
+        preview=toggle_preview,
     )
-    # 先 pack 右侧固定/关闭，再 pack 左侧标题与「检查更新」，避免布局互相挤压。
-    for btn in (btn_win_pin, btn_win_close):
-        btn.pack(side="left", padx=2, anchor="center")
-    win_btn_host.pack(side="right", anchor="center")
-    lbl_title.pack(side="left", anchor="center")
-    lbl_f1_hint.pack(side="left", padx=(10, 0), anchor="center")
-    btn_check_update.pack(side="left", padx=(12, 0), anchor="center")
-    refresh_pin_button()
-    # 自定义标题栏拖动窗口（标题栏整块可拖，避免误拖内容区）
-    for w in (
-        title_bar,
-        title_row,
-        lbl_title,
-        lbl_f1_hint,
-        btn_check_update,
-        win_btn_host,
-        btn_win_pin,
-        btn_win_close,
-    ):
-        w.bind("<ButtonPress-1>", on_title_press)
-        w.bind("<B1-Motion>", on_title_drag)
+    view.set_pin(is_pinned_topmost)
+    for widget in view.drag_widgets:
+        widget.bind("<ButtonPress-1>", on_title_press)
+        widget.bind("<B1-Motion>", on_title_drag)
+    view.grip_row.configure(cursor="size_ns")
+    view.grip_row.bind("<ButtonPress-1>", on_resize_press)
+    view.grip_row.bind("<B1-Motion>", lambda event: on_resize_drag(event, resize_width=False))
+    view.grip.configure(cursor="size_nw_se")
+    view.grip.bind("<ButtonPress-1>", on_resize_press)
+    view.grip.bind("<B1-Motion>", on_resize_drag)
 
-    # 标题栏与主内容区之间的分隔线，强化层次
-    title_sep = tk.Frame(frame, bg="#334155", height=1)
-    title_sep.pack(fill="x", pady=(0, 0))
-
-    # 主内容区：与标题栏背景区分；状态与勾选分两行，避免长文案与勾选框同一行重叠
-    # 注意：Frame 构造参数 pady 必须是单值，不能传 (top, bottom) 元组；
-    # 否则 Tk 会抛出 TclError（bad screen distance），导致窗口启动即失败。
-    content_card = tk.Frame(frame, bg=BG_CARD, padx=8, pady=6)
-    # 上提主内容卡片，紧贴标题分隔线下方。
-    content_card.pack(fill="x", pady=(0, 4))
-    # 主内容区按 2 列布局：
-    # - 左列分两行：上=状态、下=主按钮
-    # - 右列：勾选框
-    content_grid = tk.Frame(content_card, bg=BG_CARD)
-    content_grid.pack(fill="x")
-    # 右侧「结束后点赞」等控件保留最小宽度，避免长状态文案把该列挤成 0 宽不可见。
-    _right_col_minsize = 220
-    content_grid.grid_columnconfigure(0, weight=1)
-    content_grid.grid_columnconfigure(1, weight=0, minsize=_right_col_minsize)
-    content_grid.grid_rowconfigure(0, weight=0)
-    content_grid.grid_rowconfigure(1, weight=0)
-
-    left_status_frame = tk.Frame(content_grid, bg=BG_CARD)
-    left_status_frame.grid(row=0, column=0, sticky="ew", padx=(0, 4), pady=(0, 4))
-    # 换行宽度 = 窗口宽 − 卡片边距 − 右侧列最小宽 − 列间距，避免 wrap 过宽占满整行挤压右列。
-    _status_wrap_px = max(200, int(win_w - 16 - _right_col_minsize - 24))
-    status_text_label = tk.Label(
-        left_status_frame,
-        textvariable=status_line_var,
-        fg="#93c5fd",
-        bg=BG_CARD,
-        font=("Microsoft YaHei UI", 10),
-        anchor="w",
-        justify="left",
-        wraplength=_status_wrap_px,
+    settings = view.settings
+    settings.section("自动化")
+    settings.option(
+        "单高潮模式", "仅执行开始、单高潮和再来一次；与实验切换互斥。",
+        single_cum_mode_enabled_var, on_single_cum_mode_toggle,
     )
-    # anchor=center：在父 Frame 行高大于标签内容时，整块状态文案在垂直方向居中（单行时无影响）。
-    status_text_label.pack(fill="x", anchor="center")
-
-    # 左列第二行：主控制按钮，紧贴状态下方。
-    top_btn_frame = tk.Frame(content_grid, bg=BG_CARD)
-    top_btn_frame.grid(row=1, column=0, sticky="w", padx=(0, 4), pady=(0, 0))
-    btn_pause = create_round_button(
-        top_btn_frame,
-        pause_button_text(),
-        toggle_pause,
-        168,
-        42,
-        BTN_SUCCESS if state.manual_pause else BTN_DANGER,
-        "#2f8f4a" if state.manual_pause else "#dc2626",
-        radius=16,
-        font=("Microsoft YaHei UI", 11, "bold"),
-        fg="white",
+    chk_experiment_switch = settings.option(
+        "实验切换", "需先标定实验卡片、身体部位和恢复体力按钮。",
+        experiment_switch_enabled_var, on_experiment_switch_toggle,
     )
-    btn_menu = create_round_button(
-        top_btn_frame,
-        "自定义标定",
-        toggle_submenu,
-        140,
-        42,
-        BTN_BG,
-        BTN_HOVER,
-        radius=16,
-        font=("Microsoft YaHei UI", 11, "bold"),
+    settings.option(
+        "自动补充体力", "需要体力不足图标、独立补充按钮和使用凝胶确认三项标定。",
+        auto_refill_stamina_var, on_auto_refill_stamina_toggle,
     )
-    btn_settings = create_round_button(
-        top_btn_frame,
-        "设置",
-        toggle_settings,
-        100,
-        42,
-        BTN_BG,
-        BTN_HOVER,
-        radius=16,
-        font=("Microsoft YaHei UI", 11, "bold"),
+    chk_like_enabled = settings.option(
+        "启用点赞", "主流程可用 F3 安排一次点赞；单高潮模式按赞池检测。",
+        like_enabled_var, on_like_enabled_toggle,
     )
-    # 原第三颗「退出脚本」已取消（标题栏 ✕ 关闭即可）；此处保留占位，避免按钮左移改变布局。
-    btn_exit_spacer = tk.Frame(top_btn_frame, width=120, height=42, bg=BG_CARD)
-    btn_exit_spacer.pack_propagate(False)
-    for btn in (btn_pause, btn_menu, btn_settings):
-        btn.pack(side="left", padx=4, anchor="center")
-    btn_exit_spacer.pack(side="left", padx=4, anchor="center")
-
-    # 右列：勾选项竖向排列、左端对齐；用 grid 上下行 weight 均分，使整列在「状态+按钮」总高度内垂直居中。
-    like_option_frame = tk.Frame(content_grid, bg=BG_CARD, padx=1, pady=2)
-    like_option_frame.grid(row=0, column=1, rowspan=2, sticky="ns")
-    like_option_frame.grid_columnconfigure(0, weight=1)
-    like_option_frame.grid_rowconfigure(0, weight=1)
-    like_option_frame.grid_rowconfigure(1, weight=0)
-    like_option_frame.grid_rowconfigure(2, weight=1)
-    like_option_right = tk.Frame(like_option_frame, bg=BG_CARD)
-    like_option_right.grid(row=1, column=0, sticky="w")
-    # 主界面仅保留「结束后执行点赞」；其余勾选收进「设置」子页面。
-    chk_like_force = ttk.Checkbutton(
-        like_option_right,
-        text="结束后执行点赞-F3",
-        variable=like_force_next_var,
-        command=on_like_force_next_toggle,
-        style="Like.Big.TCheckbutton",
-        cursor="hand2",
+    settings.section("悬浮窗")
+    settings.option(
+        "无边框全屏兼容", "游戏内请选无边框全屏。此开关维持悬浮窗置顶，不覆盖真独占全屏。",
+        overlay_dx_var, on_overlay_dx_toggle,
     )
-    chk_like_force.pack(anchor="w", pady=(2, 0))
-
-    # 「设置」：默认折叠，内含全屏兼容、点赞/实验/单高潮、自动补体力等开关。
-    settings_host = tk.LabelFrame(
-        content_card,
-        text="设置",
-        bg=BG_CARD,
-        fg=FG_MUTED,
-        font=("Microsoft YaHei UI", 9),
-        padx=6,
-        pady=4,
+    settings.section("应用更新")
+    settings.option(
+        "Beta 更新通道", "开启后包含预发布版本；关闭时仅检查正式版。",
+        update_beta_var, on_update_channel_toggle,
     )
-    settings_inner = tk.Frame(settings_host, bg=BG_CARD)
-    settings_inner.pack(fill="x")
-    chk_overlay_dx = ttk.Checkbutton(
-        settings_inner,
-        text="全屏模式兼容",
-        variable=overlay_dx_var,
-        command=on_overlay_dx_toggle,
-        style="Like.Big.TCheckbutton",
-        cursor="hand2",
-    )
-    chk_overlay_dx.pack(anchor="w", pady=(0, 2))
-    chk_like_enabled = ttk.Checkbutton(
-        settings_inner,
-        text="启用点赞功能",
-        variable=like_enabled_var,
-        command=on_like_enabled_toggle,
-        style="Like.Big.TCheckbutton",
-        cursor="hand2",
-    )
-    chk_like_enabled.pack(anchor="w", pady=(0, 2))
-    chk_experiment_switch = ttk.Checkbutton(
-        settings_inner,
-        text="启用实验切换",
-        variable=experiment_switch_enabled_var,
-        command=on_experiment_switch_toggle,
-        style="Like.Big.TCheckbutton",
-        cursor="hand2",
-    )
-    chk_experiment_switch.pack(anchor="w", pady=2)
-    chk_single_cum_mode = ttk.Checkbutton(
-        settings_inner,
-        text="单高潮模式（仅三按钮）",
-        variable=single_cum_mode_enabled_var,
-        command=on_single_cum_mode_toggle,
-        style="Like.Big.TCheckbutton",
-        cursor="hand2",
-    )
-    chk_single_cum_mode.pack(anchor="w", pady=(0, 2))
-    chk_auto_refill_stamina = ttk.Checkbutton(
-        settings_inner,
-        text="自动补充体力",
-        variable=auto_refill_stamina_var,
-        command=on_auto_refill_stamina_toggle,
-        style="Like.Big.TCheckbutton",
-        cursor="hand2",
-    )
-    chk_auto_refill_stamina.pack(anchor="w", pady=(0, 2))
-    chk_update_beta = ttk.Checkbutton(
-        settings_inner,
-        text="Beta 更新通道（接收 GitHub 预发布；关闭则仅正式版 Release）",
-        variable=update_beta_var,
-        command=on_update_channel_toggle,
-        style="Like.Big.TCheckbutton",
-        cursor="hand2",
-    )
-    chk_update_beta.pack(anchor="w", pady=(0, 4))
+    btn_check_update = settings.add_updates(on_check_update)
     refresh_feature_option_states()
-
-    submenu_host = tk.Frame(frame, bg=BG_APP)
-    # 使用“无可见滚动条”模式：避免滚动条占位影响可视区域，滚动靠鼠标滚轮完成。
-    submenu_canvas = tk.Canvas(submenu_host, bg=BG_APP, highlightthickness=0, bd=0, height=250)
-    submenu_canvas.pack(side="left", fill="both", expand=True)
-
-    submenu_frame = tk.LabelFrame(
-        submenu_canvas,
-        text="标定项（绿=已标定，红=未标定）",
-        padx=8,
-        pady=8,
-        bg=BG_CARD,
-        fg=FG_MUTED,
-        font=("Microsoft YaHei UI", 10),
-    )
-    submenu_canvas_window = submenu_canvas.create_window((0, 0), window=submenu_frame, anchor="nw")
-
-    def _on_submenu_configure(_event):
-        submenu_canvas.configure(scrollregion=submenu_canvas.bbox("all"))
-        submenu_canvas.itemconfigure(submenu_canvas_window, width=submenu_canvas.winfo_width())
-
-    submenu_frame.bind("<Configure>", _on_submenu_configure)
-    submenu_canvas.bind("<Configure>", _on_submenu_configure)
-
-    resize_row = tk.Frame(frame, bg=BG_APP, height=14)
-    try:
-        resize_row.configure(cursor="size_ns")
-    except tk.TclError:
-        pass
-    resize_row.pack(side="bottom", fill="x")
-    resize_handle = tk.Canvas(resize_row, width=20, height=14, bg=BG_APP, highlightthickness=0, bd=0)
-    try:
-        resize_handle.configure(cursor="size_nw_se")
-    except tk.TclError:
-        pass
-    resize_handle.pack(side="right", padx=(0, 2), pady=(0, 0))
-    resize_handle.create_line(7, 13, 19, 1, fill="#64748b", width=2)
-    resize_handle.create_line(12, 13, 19, 6, fill="#64748b", width=2)
-    resize_handle.create_line(17, 13, 19, 11, fill="#64748b", width=2)
-    resize_row.bind("<ButtonPress-1>", on_resize_press)
-    resize_row.bind("<B1-Motion>", lambda event: on_resize_drag(event, resize_width=False, resize_height=True))
-    resize_handle.bind("<ButtonPress-1>", on_resize_press)
-    resize_handle.bind("<B1-Motion>", on_resize_drag)
-
-    def _on_mousewheel(event):
-        # 仅在二级菜单展开时处理滚轮，避免影响其他区域。
-        if not submenu_host.winfo_ismapped():
-            return
-        step = int(-event.delta / 120) if event.delta != 0 else 0
-        if step != 0:
-            submenu_canvas.yview_scroll(step, "units")
-
-    def _on_shift_mousewheel(event):
-        if not submenu_host.winfo_ismapped():
-            return
-        step = int(-event.delta / 120) if event.delta != 0 else 0
-        if step != 0:
-            submenu_canvas.xview_scroll(step, "units")
-
-    # 使用全局绑定，避免鼠标位于子控件时滚轮事件丢失导致“滚不动”。
-    root.bind_all("<MouseWheel>", _on_mousewheel, add="+")
-    root.bind_all("<Shift-MouseWheel>", _on_shift_mousewheel, add="+")
-    def calibration_column_count(width):
-        width = int(width)
-        if width >= 1080:
-            return 5
-        if width >= 820:
-            return 4
-        return 3
-
-    def relayout_calibration_buttons(width=None):
-        nonlocal layout_column_count
-        if not calib_buttons:
-            return
-        current_width = int(width if width is not None else root.winfo_width())
-        column_count = calibration_column_count(current_width)
-        if column_count == layout_column_count:
-            return
-        layout_column_count = column_count
-        for btn in calib_buttons.values():
-            btn.grid_forget()
-        for idx, (key, _label) in enumerate(CALIBRATION_ITEMS):
-            row = idx // column_count
-            col = idx % column_count
-            calib_buttons[key].grid(row=row, column=col, padx=4, pady=4, sticky="nsew")
-        for col in range(5):
-            submenu_frame.grid_columnconfigure(col, weight=1 if col < column_count else 0)
-
-    def refresh_responsive_layout(width=None, height=None):
-        nonlocal min_win_w
-        current_width = int(width if width is not None else root.winfo_width())
-        current_height = int(height if height is not None else root.winfo_height())
-        compact_width = current_width < 690
-
-        pin_w = btn_win_pin.min_width() if compact_width else 100
-        btn_win_pin.set_size(pin_w, 32)
-        btn_win_close.set_size(42, 32)
-        btn_check_update.set_size(btn_check_update.min_width() if compact_width else 104, 32)
-
-        if compact_width:
-            content_grid.grid_columnconfigure(0, weight=1)
-            content_grid.grid_columnconfigure(1, weight=0, minsize=0)
-            left_status_frame.grid_configure(row=0, column=0, sticky="ew", padx=(0, 0), pady=(0, 4))
-            top_btn_frame.grid_configure(row=1, column=0, sticky="w", padx=(0, 0), pady=(0, 0))
-            like_option_frame.grid_configure(row=2, column=0, rowspan=1, sticky="w", pady=(4, 0))
-        else:
-            content_grid.grid_columnconfigure(0, weight=1)
-            content_grid.grid_columnconfigure(1, weight=0, minsize=_right_col_minsize)
-            left_status_frame.grid_configure(row=0, column=0, sticky="ew", padx=(0, 4), pady=(0, 4))
-            top_btn_frame.grid_configure(row=1, column=0, sticky="w", padx=(0, 4), pady=(0, 0))
-            like_option_frame.grid_configure(row=0, column=1, rowspan=2, sticky="ns", pady=(0, 0))
-
-        content_outer_pad = 20 + 16 + 12
-        side_reserved = 0 if compact_width else _right_col_minsize + 12
-        button_area = max(1, current_width - content_outer_pad - side_reserved)
-        main_buttons = (
-            (btn_pause, 168),
-            (btn_menu, 140),
-            (btn_settings, 100),
-        )
-        pack_pad = 8 * len(main_buttons)
-        min_widths = [btn.min_width() for btn, _ in main_buttons]
-        design_widths = [design for _btn, design in main_buttons]
-        min_sum = sum(min_widths) + pack_pad
-        design_sum = sum(design_widths) + pack_pad
-        if button_area >= design_sum:
-            target_widths = design_widths
-        else:
-            extra = max(0, button_area - min_sum)
-            design_extra = max(1, sum(max(0, d - m) for d, m in zip(design_widths, min_widths)))
-            target_widths = [
-                int(m + extra * max(0, d - m) / design_extra)
-                for d, m in zip(design_widths, min_widths)
-            ]
-        btn_h = 38 if compact_width else 42
-        for (btn, _design), target in zip(main_buttons, target_widths):
-            btn.set_size(target, btn_h)
-        btn_exit_spacer.configure(width=0 if compact_width else max(0, button_area - sum(target_widths) - pack_pad))
-
-        status_side = 0 if compact_width else _right_col_minsize + 24
-        status_wrap_px = max(180, current_width - 20 - 16 - status_side)
-        if status_text_label is not None:
-            status_text_label.configure(wraplength=status_wrap_px)
-
-        relayout_calibration_buttons(current_width)
-        root.update_idletasks()
-        title_min_w = (
-            20
-            + 16
-            + lbl_title.winfo_reqwidth()
-            + lbl_f1_hint.winfo_reqwidth()
-            + btn_check_update.min_width()
-            + btn_win_pin.min_width()
-            + btn_win_close.min_width()
-            + 72
-        )
-        content_min_w = 20 + 16 + max(min_sum, chk_like_force.winfo_reqwidth())
-        min_win_w = max(460, title_min_w, content_min_w)
-        min_h = (
-            int(frame.cget("pady")) * 2
-            + title_bar.winfo_reqheight()
-            + title_sep.winfo_reqheight()
-            + content_card.winfo_reqheight()
-            + resize_row.winfo_reqheight()
-            + 10
-        )
-        try:
-            if submenu_host.winfo_ismapped():
-                chrome_h = (
-                    title_bar.winfo_height()
-                    + title_sep.winfo_height()
-                    + content_card.winfo_height()
-                    + resize_row.winfo_height()
-                    + 34
-                )
-                submenu_canvas.configure(height=max(120, current_height - chrome_h))
-                submenu_canvas.itemconfigure(submenu_canvas_window, width=max(1, submenu_canvas.winfo_width()))
-                submenu_canvas.configure(scrollregion=submenu_canvas.bbox("all"))
-                min_h = max(min_h + 124, 320)
-        except tk.TclError:
-            pass
-        root.minsize(min_win_w, max(min_win_h, int(min_h)))
-
-    # 标定按钮横向网格排布：随窗口宽度在 3/4/5 列之间自适应。
-    for key, label in CALIBRATION_ITEMS:
-        btn = tk.Button(submenu_frame, text=label, width=12, command=lambda k=key: trigger_item(k))
-        style_button(btn, normal_bg=BTN_DANGER, hover_bg="#dc2626")
-        calib_buttons[key] = btn
-
-    relayout_calibration_buttons(win_w)
-    refresh_responsive_layout(win_w, win_h_collapsed)
-
-    def fit_collapsed_height():
-        """
-        未展开标定菜单时，将窗口高度收束到实际内容高度，消除底部大块留白。
-        仅在折叠态调用；展开态由 win_h_expanded 控制。
-        """
-        nonlocal win_h_collapsed
-        try:
-            if submenu_host.winfo_ismapped():
-                return
-        except tk.TclError:
-            return
-        try:
-            settings_open = settings_host is not None and settings_host.winfo_ismapped()
-        except tk.TclError:
-            return
-        h = _height_for_collapsed_shell()
-        if not settings_open:
-            win_h_collapsed = h
-        cx, cy = clamp_window_pos(h, root.winfo_x(), root.winfo_y())
-        root.geometry(f"{win_w}x{h}+{cx}+{cy}")
 
     def collapse_expanded_subpanels():
         """
         继续运行或 F1 恢复后调用：收起「自定义标定」「设置」子区域，
         关闭 F12 标定项选择窗与全屏标定叠加层，避免展开的 UI 遮挡游戏区域、影响模板匹配。
         """
-        try:
-            if submenu_host.winfo_ismapped():
-                submenu_host.pack_forget()
-            if settings_host is not None and settings_host.winfo_ismapped():
-                settings_host.pack_forget()
-        except tk.TclError:
-            pass
-        if selector_win is not None and selector_win.winfo_exists():
-            close_selector_window(reset_phase=False)
-        if all_overlay.is_open():
-            all_overlay.close()
-        state.show_all_calibration_overlay = False
-        _apply_shell_height()
-        root.after(10, fit_collapsed_height)
+        show_page(None)
+        view.close_details()
+        close_preview()
 
-    root.bind("<Configure>", on_root_configure, add="+")
-    root.protocol("WM_DELETE_WINDOW", on_exit)
-    apply_overlay_mode(force=True)
-    # overrideredirect 窗口在部分环境下需显式 deiconify/lift，避免启动后落在其它窗口后不可见
+    apply_pause_ui_text()
     root.update_idletasks()
+    min_win_w = min(screen_w, max(min_win_w, view.minimum_width()))
+    win_w = max(min_win_w, win_w)
+    win_h_collapsed = min(screen_h, max(min_height(), win_h_collapsed))
+    show_page(None, position=(win_x, win_y))
+    root.bind("<Configure>", on_root_configure, add="+")
+    root.bind("<Escape>", on_escape)
+    root.protocol("WM_DELETE_WINDOW", on_exit)
     root.deiconify()
     root.lift()
-    root.attributes("-topmost", is_pinned_topmost)
-    # 首次布局完成后收紧折叠高度（标定菜单默认收起）
-    root.after(80, fit_collapsed_height)
+    apply_overlay_mode(force=True)
+
+    def try_focus_console(attempts=4):
+        if not state.manual_pause or state.resume_requested is not None or state.calibration_active:
+            return
+        if focus_console(root, view.title):
+            return
+        if attempts > 1:
+            root.after(45, lambda: try_focus_console(attempts - 1))
+        else:
+            state.set_status("输入已急停；无法自动接管光标，请 Alt+Tab 切到悬浮窗")
+            apply_pause_ui_text()
+
+    def service_controls():
+        root.after(30, service_controls)
+        if state.focus_console_requested:
+            state.focus_console_requested = False
+            try_focus_console()
+        if state.resume_requested is not None and state.resume_requested is not handled_resume:
+            resume_run(state.resume_requested)
+        if state.preview_requested.is_set():
+            state.preview_requested.clear()
+            toggle_preview()
+        if state.pending_calibration is not None:
+            key = state.pending_calibration
+            state.pending_calibration = None
+            try:
+                overlay.open_for_item(key, CALIBRATION_LABELS[key])
+            except Exception as exc:
+                if overlay.is_open():
+                    overlay.cancel()
+                state.calibration_active = False
+                reason = str(exc) if isinstance(exc, RuntimeError) else "请检查游戏窗口及标定配置"
+                if not isinstance(exc, RuntimeError):
+                    logging.exception("Cannot open calibration item %s", key)
+                state.set_status(f"无法打开标定：{reason}")
+                apply_pause_ui_text()
+                messagebox.showwarning("无法打开标定", reason, parent=root)
+        apply_pause_ui_text()
 
     def refresh():
-        status_var.set(f"流程: {_flow_text_for_status_line()}")
-        # F1 在键盘钩子线程里触发，必须在主线程里执行 Tk 的 pack/destroy。
-        if getattr(state, "collapse_subpanels_request", False):
-            state.collapse_subpanels_request = False
-            collapse_expanded_subpanels()
         apply_pause_ui_text()
         # 不再周期性强制置顶，避免和游戏窗口抢焦点。
         # 悬浮状态仅在按钮切换时生效。
@@ -2627,24 +2042,17 @@ def launch_floating_window(config_store, state, window_service):
         if auto_refill_stamina_var.get() != cfg_auto_refill:
             auto_refill_stamina_var.set(cfg_auto_refill)
         refresh_feature_option_states()
-        refresh_button_colors()
-        if bool(getattr(state, "open_calibration_overlay_selector", False)):
-            open_selector_window()
-        elif selector_win is not None and selector_win.winfo_exists() and state.calibration_overlay_phase != "await_selection":
-            # 避免状态与窗口不一致（例如外部重置状态）时残留选择窗。
-            close_selector_window(reset_phase=False)
-        if bool(getattr(state, "show_all_calibration_overlay", False)):
-            if not all_overlay.is_open():
-                all_overlay.open()
-            all_overlay.redraw()
-        else:
-            if all_overlay.is_open():
-                all_overlay.close()
-        if state.pending_calibration is not None:
-            key = state.pending_calibration
-            state.pending_calibration = None
-            overlay.open_for_item(key, label_map[key])
+        view.calibration.refresh(config_store.data.get("calibration_done", {}))
+        if all_overlay.is_open():
+            try:
+                all_overlay.redraw()
+            except Exception:
+                logging.exception("Cannot refresh calibration preview")
+                close_preview()
+                state.set_status("预览已关闭：无法读取游戏窗口")
+        apply_overlay_mode()
         root.after(250, refresh)
 
     refresh()
+    root.after(30, service_controls)
     root.mainloop()

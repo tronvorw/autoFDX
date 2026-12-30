@@ -7,6 +7,7 @@ import numpy as np
 
 from .capture import shared_capture
 from .config import PROJECT_ROOT, TEMPLATES_DIR
+from .layout_adapt import LayoutAdapter
 from . import log_codes as C
 from .run_log import log, log_debug
 
@@ -94,6 +95,7 @@ class VisionService:
         self.config_store = config_store
         self.runtime_state = runtime_state
         self.window_service = window_service
+        self.layout = LayoutAdapter(window_service)
         # 模板缓存：避免高频 match 时重复磁盘读取/解码导致卡顿。
         # 结构: {abs_path: (mtime, gray_image)}
         self._template_cache = {}
@@ -124,6 +126,9 @@ class VisionService:
         return self.config_store.data
 
     def get_template_path(self, template_name):
+        layout_path = self.layout.template_path(template_name)
+        if layout_path:
+            return layout_path
         custom_name = self.config.get("custom_templates", {}).get(template_name)
         if custom_name:
             custom_path = PROJECT_ROOT / custom_name
@@ -142,19 +147,21 @@ class VisionService:
     def _ordered_scales(self):
         """已标定画面优先试 1.0；命中阈值后即可返回，其余尺度只在未命中时继续。"""
         raw = self.config.get("template_match", {}).get("scales", [1.0])
+        raw = self.layout.match_scales(raw)
         scales = []
         for item in raw:
             try:
                 scales.append(float(item))
             except Exception:
                 continue
+        target = self.layout.resolution_scale()
         if not scales:
-            return [1.0]
+            return [target]
         ordered = []
-        if any(abs(scale - 1.0) < 1e-6 for scale in scales):
-            ordered.append(1.0)
+        nearest = min(scales, key=lambda scale: abs(scale - target))
+        ordered.append(nearest)
         for scale in scales:
-            if abs(scale - 1.0) >= 1e-6:
+            if abs(scale - nearest) >= 1e-6:
                 ordered.append(scale)
         return ordered
 
@@ -292,10 +299,13 @@ class VisionService:
             )
 
         # 如果用户已标定该模板区域（或调用方指定 search_norm_rect），则仅在“区域 + 冗余边距”做局部截图匹配。
-        template_regions = self.config.get("template_regions", {})
         region_norm = search_norm_rect
-        if region_norm is None and template_name in template_regions:
-            region_norm = template_regions[template_name]
+        if region_norm is None:
+            region_norm = self.layout.template_region(template_name)
+        if region_norm is None:
+            template_regions = self.config.get("template_regions", {})
+            if template_name in template_regions:
+                region_norm = template_regions[template_name]
         if region_norm is not None:
             nx1, ny1, nx2, ny2 = region_norm
             margin = int(
@@ -303,6 +313,7 @@ class VisionService:
                 if search_margin is None
                 else search_margin
             )
+            margin = self.layout.search_margin(margin)
             x1 = int(nx1 * width)
             y1 = int(ny1 * height)
             x2 = int(nx2 * width)
@@ -410,8 +421,10 @@ class VisionService:
 
     def _like_pool_capture_crop(self):
         """截取赞池标定外接矩形；返回 (crop_bgr, ox, oy, ow, oh)。"""
-        rects = self.config.get("calibration_rects", {})
-        outer = rects.get("like_pool")
+        outer = self.layout.rect("like_pool")
+        if outer is None:
+            rects = self.config.get("calibration_rects", {})
+            outer = rects.get("like_pool")
         if not isinstance(outer, (list, tuple)) or len(outer) != 4:
             return None
         _left, _top, w, h = self.window_service.get_window_region()
@@ -539,6 +552,9 @@ class VisionService:
 
     def _default_progress_bar_norm(self, bar_slot):
         calib_key = _BAR_SLOT_CALIB_KEY.get(bar_slot, bar_slot)
+        adapted = self.layout.rect(calib_key)
+        if isinstance(adapted, list) and len(adapted) == 4:
+            return adapted
         cr = self.config.get("calibration_rects", {})
         norm = cr.get(calib_key)
         if isinstance(norm, list) and len(norm) == 4:

@@ -91,8 +91,8 @@ def build_default_config():
         "scroll_region": [0.46, 0.42, 0.54, 0.58],
         "safe_move_point": [0.95, 0.92],
         "ui_window_pos": [20, 20],
-        "ui_window_size": [780, 200],
-        "ui_window_expanded_size": [780, 500],
+        "ui_window_size": [560, 190],
+        "ui_window_expanded_size": [560, 530],
         "custom_templates": {},
         # “拉出新实验滚动”动作标定结果：
         # - x/y: 归一化鼠标坐标
@@ -154,7 +154,7 @@ def build_default_config():
         "finish_wait_esc_max": 30,
         # 移动视角部署：整圈旋转时长、连点间隔、微步像素、转速倍率。
         "deploy_move_duration_sec": 10.0,
-        "deploy_move_click_interval_sec": 0.036,
+        "deploy_move_click_interval_sec": 0.012,
         "deploy_move_loop_tick_sec": 0.004,
         "deploy_move_max_step_px": 10,
         "deploy_move_poll_interval_sec": 0.08,
@@ -356,7 +356,13 @@ class ConfigStore:
         self.data.setdefault("finish_wait_timeout_sec", 20.0)
         self.data.setdefault("finish_wait_esc_max", 30)
         self.data.setdefault("deploy_move_duration_sec", 10.0)
-        self.data.setdefault("deploy_move_click_interval_sec", 0.036)
+        self.data.setdefault("deploy_move_click_interval_sec", 0.012)
+        # 旧默认 36ms 在识别阻塞时会漏点；若仍是旧默认则抬到 12ms。
+        try:
+            if abs(float(self.data.get("deploy_move_click_interval_sec", 0.012)) - 0.036) < 1e-6:
+                self.data["deploy_move_click_interval_sec"] = 0.012
+        except Exception:
+            self.data["deploy_move_click_interval_sec"] = 0.012
         self.data.setdefault("deploy_move_loop_tick_sec", 0.004)
         self.data.setdefault("deploy_move_max_step_px", 10)
         self.data.setdefault("deploy_move_poll_interval_sec", 0.08)

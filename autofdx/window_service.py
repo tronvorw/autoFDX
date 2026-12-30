@@ -3,6 +3,7 @@ from time import monotonic
 import pyautogui
 
 from .config import WINDOW_TITLE
+from .win_window import activate_window
 
 # 窗口几何短缓存：同一识别周期内多次 match/裁切不必反复枚举窗口。
 _REGION_CACHE_TTL_SEC = 0.05
@@ -37,6 +38,21 @@ class WindowService:
         self._region_cache = region
         self._region_cache_ts = now
         return region
+
+    def get_visible_game_region(self):
+        win = self.get_game_window()
+        if win.isMinimized:
+            raise RuntimeError("游戏窗口已最小化，请先恢复游戏窗口")
+        region = (win.left, win.top, win.width, win.height)
+        if region[2] <= 0 or region[3] <= 0:
+            raise RuntimeError("无法读取游戏窗口尺寸")
+        return region
+
+    def activate_game(self):
+        win = self.get_game_window()
+        if win.isMinimized:
+            raise RuntimeError("游戏窗口已最小化，请先恢复游戏窗口")
+        return activate_window(win._hWnd)
 
     def denormalize_region(self, region):
         _, _, width, height = self.get_window_region()

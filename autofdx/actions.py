@@ -1,15 +1,16 @@
 import ctypes
 import sys
+import threading
 from ctypes import wintypes
-from time import monotonic, sleep
+from time import monotonic
 
 import cv2
-import keyboard
 import numpy as np
 import pyautogui
 
 from . import log_codes as C
 from .run_log import log, log_debug
+from .state import InputCancelled
 
 # ---------------------------------------------------------------------------
 # SendInput 底层鼠标移动（仅 Windows）
@@ -19,11 +20,37 @@ if sys.platform == "win32":
     _ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 
     _INPUT_MOUSE = 0
+    _INPUT_KEYBOARD = 1
     _MOUSEEVENTF_MOVE = 0x0001
     _MOUSEEVENTF_LEFTDOWN = 0x0002
     _MOUSEEVENTF_LEFTUP = 0x0004
+    _KEYEVENTF_EXTENDEDKEY = 0x0001
+    _KEYEVENTF_KEYUP = 0x0002
+    _KEYEVENTF_SCANCODE = 0x0008
+    _MAPVK_VK_TO_VSC = 0
+
+    # 脚本实际会发的键：用硬件扫描码，避免 Unreal/DirectInput 丢掉虚拟键。
+    _SCAN_CODES = {
+        "esc": (0x01, False),
+        "escape": (0x01, False),
+        "1": (0x02, False),
+        "e": (0x12, False),
+        "j": (0x24, False),
+        "k": (0x25, False),
+    }
+    _NAMED_VK = {
+        "esc": 0x1B,
+        "escape": 0x1B,
+        "enter": 0x0D,
+        "space": 0x20,
+        "tab": 0x09,
+    }
 
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _user32.MapVirtualKeyW.argtypes = (wintypes.UINT, wintypes.UINT)
+    _user32.MapVirtualKeyW.restype = wintypes.UINT
+    _user32.VkKeyScanW.argtypes = (wintypes.WCHAR,)
+    _user32.VkKeyScanW.restype = ctypes.c_short
 
     class _MOUSEINPUT(ctypes.Structure):
         _fields_ = (
@@ -80,25 +107,79 @@ if sys.platform == "win32":
             return False
         return True
 
-    def _send_left_click() -> None:
-        """SendInput 左键按下/抬起，比 pyautogui 更适合高频连点。"""
-        for flag in (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP):
-            inp = _INPUT()
-            inp.type = _INPUT_MOUSE
-            inp.u.mi = _MOUSEINPUT(0, 0, 0, flag, 0, _ULONG_PTR(0))
-            sent = _user32.SendInput(1, ctypes.byref(inp), _INPUT_SIZE)
-            if sent != 1:
-                err = ctypes.get_last_error()
-                log(C.SYS003, sent=sent, err=err, kind="click")
-                return
+    def _send_left_button(up=False) -> bool:
+        inp = _INPUT()
+        inp.type = _INPUT_MOUSE
+        flags = _MOUSEEVENTF_LEFTUP if up else _MOUSEEVENTF_LEFTDOWN
+        inp.u.mi = _MOUSEINPUT(0, 0, 0, flags, 0, _ULONG_PTR(0))
+        sent = _user32.SendInput(1, ctypes.byref(inp), _INPUT_SIZE)
+        if sent != 1:
+            err = ctypes.get_last_error()
+            log(C.SYS003, sent=sent, err=err, kind="click_up" if up else "click_down")
+        return sent == 1
+
+    def _scan_code_for_key(key):
+        """把按键名解析成硬件扫描码；extended 表示方向键一类扩展键。"""
+        name = str(key).strip().lower()
+        mapped = _SCAN_CODES.get(name)
+        if mapped is not None:
+            return mapped
+
+        vk = _NAMED_VK.get(name)
+        if vk is None and len(name) == 1:
+            vk_scan = int(_user32.VkKeyScanW(name))
+            if vk_scan != -1:
+                vk = vk_scan & 0xFF
+        if vk is None:
+            return None
+
+        scan = int(_user32.MapVirtualKeyW(vk, _MAPVK_VK_TO_VSC))
+        if scan <= 0:
+            return None
+        extended = vk in (0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E)
+        return scan, extended
+
+    def _send_scan_key(scan_code, key_up=False, extended=False) -> bool:
+        flags = _KEYEVENTF_SCANCODE
+        if extended:
+            flags |= _KEYEVENTF_EXTENDEDKEY
+        if key_up:
+            flags |= _KEYEVENTF_KEYUP
+        inp = _INPUT()
+        inp.type = _INPUT_KEYBOARD
+        inp.u.ki = _KEYBDINPUT(0, int(scan_code), flags, 0, _ULONG_PTR(0))
+        sent = _user32.SendInput(1, ctypes.byref(inp), _INPUT_SIZE)
+        if sent != 1:
+            err = ctypes.get_last_error()
+            log(C.SYS003, sent=sent, err=err, kind="key", scan=scan_code, up=int(bool(key_up)))
+            return False
+        return True
+
+    def _press_scan_key(state, key, hold_sec=0.04) -> bool:
+        """用扫描码 SendInput 按下并抬起，供游戏读取 Raw Input。"""
+        resolved = _scan_code_for_key(key)
+        if resolved is None:
+            log(C.SYS003, kind="key", key=key, reason="unmapped")
+            return False
+        scan_code, extended = resolved
+        return state.hold_input(
+            lambda: _send_scan_key(scan_code, extended=extended),
+            lambda: _send_scan_key(scan_code, key_up=True, extended=extended),
+            max(0.02, float(hold_sec)),
+        )
 else:
     def _send_relative_move(dx: int, dy: int) -> bool:
         """非 Windows 回退：用 pyautogui 模拟。"""
         pyautogui.moveRel(dx, dy)
         return True
 
-    def _send_left_click() -> None:
-        pyautogui.leftClick()
+    def _send_left_button(up=False) -> bool:
+        (pyautogui.mouseUp if up else pyautogui.mouseDown)()
+        return True
+
+    def _press_scan_key(state, key, hold_sec=0.04) -> bool:
+        state.dispatch_input(pyautogui.press, key)
+        return True
 
 
 class GameActions:
@@ -115,35 +196,56 @@ class GameActions:
         self.state = state
         self.window_service = window_service
         self.vision_service = vision_service
+        self.layout = vision_service.layout
         self._last_special_action_red_info = {}
 
     def _inp(self):
         return None
 
     def _move_rel(self, dx: int, dy: int) -> bool:
-        return _send_relative_move(dx, dy)
+        return self.state.dispatch_input(_send_relative_move, dx, dy)
 
     def _left_click_sendinput(self) -> None:
-        _send_left_click()
+        self.state.hold_input(_send_left_button, lambda: _send_left_button(up=True), 0.035)
+
+    def _move_cursor_to_game_center(self) -> None:
+        """部署确认点在视野中心；先把光标移回游戏窗口中心再点。"""
+        left, top, width, height = self.window_service.get_window_region()
+        self._move_to(left + width // 2, top + height // 2)
 
     def _move_to(self, x, y) -> None:
         inp = self._inp()
         if inp is not None:
-            inp.move_to(x, y)
+            self.state.dispatch_input(inp.move_to, x, y)
         else:
-            pyautogui.moveTo(int(x), int(y))
+            self.state.dispatch_input(pyautogui.moveTo, int(x), int(y))
 
     def _left_click(self) -> None:
         inp = self._inp()
         if inp is not None:
-            inp.left_click()
+            self.state.dispatch_input(inp.left_click)
         else:
             self._left_click_sendinput()
 
+    def scroll(self, amount, x=None, y=None):
+        inp = self._inp()
+        if inp is not None:
+            self.state.dispatch_input(inp.scroll, amount, x, y)
+        else:
+            self.state.dispatch_input(pyautogui.scroll, amount)
+
     def _double_click(self, interval_sec=0.08) -> None:
         self._left_click()
-        sleep(max(0.0, float(interval_sec)))
+        self.state.wait_input(float(interval_sec))
         self._left_click()
+
+    def press_key(self, key, hold_sec=0.04) -> bool:
+        """发送一次按键。优先走可选输入后端，否则用扫描码 SendInput。"""
+        inp = self._inp()
+        if inp is not None:
+            self.state.dispatch_input(inp.press, key)
+            return True
+        return _press_scan_key(self.state, key, hold_sec=hold_sec)
 
     def reset_dynamic_learned_regions(self):
         """清空赞池圆心等动态区域（特殊动作判红始终用用户标定框）。"""
@@ -154,7 +256,7 @@ class GameActions:
         return self.config_store.data
 
     def wait(self, sec):
-        sleep(sec / 2)
+        self.state.wait_input(sec / 2)
 
     def _wait_template_disappear(
         self,
@@ -171,7 +273,7 @@ class GameActions:
         - 若在超时窗口内仍能匹配到模板，则视为本次点击失败（需要重试）。
         """
         # 点击后先给 UI 一个最小稳定时间，再做“消失”判断，降低过早采样误判。
-        sleep(max(0.0, float(settle_delay_sec)))
+        self.state.wait_input(float(settle_delay_sec))
         deadline = monotonic() + max(0.1, float(timeout_sec))
         miss_count = 0
         miss_need = max(1, int(stable_miss_required))
@@ -183,7 +285,7 @@ class GameActions:
                     return True
             else:
                 miss_count = 0
-            sleep(max(0.01, float(poll_interval_sec)))
+            self.state.wait_input(max(0.01, float(poll_interval_sec)))
         return False
 
     def _click_with_disappear_retry(
@@ -206,7 +308,7 @@ class GameActions:
             if self._wait_template_disappear(template_name, timeout_sec=disappear_timeout_sec):
                 return True
             # 未消失则判定为点击未生效，短暂等待后再次尝试。
-            sleep(max(0.05, float(retry_interval_sec)))
+            self.state.wait_input(max(0.05, float(retry_interval_sec)))
         return False
 
     def ready_to_start(self):
@@ -232,12 +334,14 @@ class GameActions:
         同时在移动前后加入短延时，降低连续动作抖动导致的误触发概率。
         """
         left, top, width, _height = self.window_service.get_window_region()
-        regions = self.config.get("template_regions", {})
-        region = regions.get(key)
+        region = self.layout.template_region(key)
+        if region is None:
+            regions = self.config.get("template_regions", {})
+            region = regions.get(key)
 
         # cum1 通常未单独标定，兼容复用 cum2 的区域宽度估算。
         if region is None and key == "cum1":
-            region = regions.get("cum2")
+            region = self.layout.template_region("cum2") or self.config.get("template_regions", {}).get("cum2")
 
         if region is not None:
             template_w_px = max(1, int((region[2] - region[0]) * width))
@@ -250,22 +354,19 @@ class GameActions:
             move_x = 220
 
         # 去抖：移动前稍等，给上一轮点击留出稳定时间窗口。
-        sleep(0.12)
-        # 右移采用“分段 + 带时长”方式，避免一次瞬移过快导致游戏内视角变化不明显。
-        # 这里分两段完成，同步增强可见性与稳定性。
+        self.state.wait_input(0.12)
+        # 保持分段移动，每个小步都经过急停闸门。不把整段插值交给不可中断的 moveRel。
         first_step = int(move_x * 0.65)
         second_step = max(1, move_x - first_step)
-        inp = self._inp()
-        if inp is not None:
-            inp.move_rel(first_step, 0, duration=0.14)
-            sleep(0.06)
-            inp.move_rel(second_step, 0, duration=0.14)
-        else:
-            pyautogui.moveRel(first_step, 0, duration=0.14)
-            sleep(0.06)
-            pyautogui.moveRel(second_step, 0, duration=0.14)
+        for index, dx in enumerate((first_step, second_step)):
+            if index:
+                self.state.wait_input(0.06)
+            x, y = pyautogui.position()
+            for step in (1, 2, 3):
+                self.state.wait_input(0.14 / 3)
+                self._move_to(x + round(dx * step / 3), y)
         # 去抖：移动后再稍等，避免“刚移动就点击”造成落点不稳定。
-        sleep(0.15)
+        self.state.wait_input(0.15)
 
     def _click_at_match(self, template_name):
         pos = self.vision_service.match(template_name)
@@ -332,7 +433,7 @@ class GameActions:
         return self._click_with_disappear_retry("finish", _click_once)
 
     def move_to_scroll_region_center(self):
-        r = self.config["scroll_region"]
+        r = self.layout.scroll_region() or self.config["scroll_region"]
         left, top, width, height = self.window_service.get_window_region()
         x = int(left + (r[0] + r[2]) * width / 2)
         y = int(top + (r[1] + r[3]) * height / 2)
@@ -360,26 +461,22 @@ class GameActions:
         if abs_point is None:
             return False
         self._move_to(abs_point[0], abs_point[1])
-        sleep(0.08)
+        self.state.wait_input(0.08)
         self._left_click()
-        sleep(0.08)
+        self.state.wait_input(0.08)
         return True
 
     def press_experiment_switch_hotkey(self):
         """实验切换入口热键：按下 E。"""
-        inp = self._inp()
-        if inp is not None:
-            inp.press("e")
-        else:
-            pyautogui.press("e")
-        sleep(0.12)
+        self.press_key("e")
+        self.state.wait_input(0.12)
 
     def click_body_part(self, index_1based):
         """
         点击“身体部位”网格点（单行 7 点）。
         index_1based 为 1-based 索引。
         """
-        point = self._point_by_1based_index(self.config.get("body_part_points", []), index_1based)
+        point = self._point_by_1based_index(self.layout.points("body_part_points"), index_1based)
         return self._click_point(point)
 
     def click_experiment_card(self, index_1based):
@@ -387,7 +484,7 @@ class GameActions:
         点击“实验卡片”网格点（3x4，共 12 点）。
         index_1based 为 1-based 索引。
         """
-        point = self._point_by_1based_index(self.config.get("experiment_points", []), index_1based)
+        point = self._point_by_1based_index(self.layout.points("experiment_points"), index_1based)
         return self._click_point(point)
 
     def estimate_selected_body_part_index_1based(self, min_spread=10.0):
@@ -397,7 +494,7 @@ class GameActions:
         """
         from .body_part_hex import detect_selected_body_part_by_darkest_hex
 
-        parts = self.config.get("body_part_points", [])
+        parts = self.layout.points("body_part_points")
         if len(parts) != 7:
             return None
         try:
@@ -431,7 +528,7 @@ class GameActions:
         while monotonic() < deadline:
             if self.has_experiment_selected_flag():
                 return True
-            sleep(max(0.01, float(poll_interval_sec)))
+            self.state.wait_input(max(0.01, float(poll_interval_sec)))
         return False
 
     def has_body_part_switch_visible(self):
@@ -454,7 +551,7 @@ class GameActions:
         while monotonic() < deadline:
             if not self.has_body_part_switch_visible():
                 return True
-            sleep(max(0.01, float(poll_interval_sec)))
+            self.state.wait_input(max(0.01, float(poll_interval_sec)))
         return False
 
     def wait_start_button(self, timeout_sec=1.0, poll_interval_sec=0.08):
@@ -468,7 +565,7 @@ class GameActions:
         while monotonic() < deadline:
             if self.ready_to_start():
                 return True
-            sleep(max(0.01, float(poll_interval_sec)))
+            self.state.wait_input(max(0.01, float(poll_interval_sec)))
         return False
 
     def move_camera_right_sendinput(self):
@@ -484,11 +581,11 @@ class GameActions:
         remainder = total_dx % step_px
         for _ in range(steps):
             self._move_rel(step_px, 0)
-            sleep(0.02)
+            self.state.wait_input(0.02)
         if remainder > 0:
             self._move_rel(remainder, 0)
         # 移动完成后短暂稳定，避免游戏来不及响应
-        sleep(0.1)
+        self.state.wait_input(0.1)
         log(C.MV001, dx=total_dx, screen_w=screen_w)
 
     def _rotation_target_dx_360(self):
@@ -518,9 +615,9 @@ class GameActions:
             except Exception:
                 duration_sec = 10.0
         try:
-            click_iv = float(cfg.get("deploy_move_click_interval_sec", 0.036))
+            click_iv = float(cfg.get("deploy_move_click_interval_sec", 0.012))
         except Exception:
-            click_iv = 0.036
+            click_iv = 0.012
         try:
             loop_tick = float(cfg.get("deploy_move_loop_tick_sec", 0.004))
         except Exception:
@@ -539,7 +636,7 @@ class GameActions:
             speed_mul = 2.0
         return {
             "duration_sec": max(1.0, float(duration_sec)),
-            "click_interval_sec": max(0.02, click_iv),
+            "click_interval_sec": max(0.008, click_iv),
             "loop_tick_sec": max(0.002, loop_tick),
             "max_step_px": max(1, min(32, max_step)),
             "poll_interval_sec": max(0.04, poll_iv),
@@ -590,6 +687,9 @@ class GameActions:
             click_iv=click_interval_sec,
             speed=speed_multiplier,
         )
+        # 转视角前先回到画面中心，避免光标停在实验卡片上导致左键点空。
+        self._move_cursor_to_game_center()
+        self.state.wait_input(0.05)
 
         def _send_dx_micro(dx: int) -> None:
             nonlocal cumulative_dx
@@ -601,46 +701,75 @@ class GameActions:
                 left -= chunk
 
         last_click_t = loop_start - click_interval_sec
-        last_vision_t = loop_start - poll_interval_sec
+        vision_lock = threading.Lock()
+        vision_state = {"start": False, "both": False}
+        vision_stop = threading.Event()
 
-        while monotonic() < outer_deadline:
-            if self.state.stop_requested:
-                log(C.MV002, reason="stop_requested")
-                return start_seen, False
-
-            now = monotonic()
-            elapsed = max(0.0, now - loop_start)
-            ideal_cumulative = min(float(rotation_target_dx), velocity_px_per_sec * elapsed)
-            target_int = min(rotation_target_dx, int(ideal_cumulative))
-            delta = target_int - cumulative_dx
-            if delta > 0:
-                # 模板检测会阻塞主循环；落后时连续微步追平，避免 10s 内走不满一整圈。
-                chase_budget = max(max_step_px * 8, int(velocity_px_per_sec * 0.05))
-                while delta > 0 and chase_budget > 0:
-                    step = min(max_step_px, delta, chase_budget)
-                    _send_dx_micro(step)
-                    chase_budget -= step
-                    delta = target_int - cumulative_dx
-
-            if now - last_click_t >= click_interval_sec:
-                self._left_click_sendinput()
-                last_click_t = now
-
-            if now - last_vision_t >= poll_interval_sec:
-                last_vision_t = now
-                has_start = bool(self.ready_to_start())
+        def _vision_loop():
+            # 识别放到后台，避免多尺度模板匹配卡住连点节奏。
+            while (not vision_stop.is_set()) and (monotonic() < outer_deadline):
+                if self.state.should_interrupt():
+                    return
+                try:
+                    has_start = bool(self.ready_to_start())
+                except Exception:
+                    has_start = False
                 try:
                     has_recover = self.vision_service.match("recover_stamina_button") is not None
                 except Exception:
                     has_recover = False
-                if has_start:
-                    start_seen = True
-                if has_start and has_recover:
-                    log(C.MV002, reason="ok_mid_try")
-                    return True, True
+                with vision_lock:
+                    if has_start:
+                        vision_state["start"] = True
+                    if has_start and has_recover:
+                        vision_state["both"] = True
+                        vision_stop.set()
+                        return
+                vision_stop.wait(poll_interval_sec)
 
-            sleep(loop_tick_sec)
+        vision_thread = threading.Thread(
+            target=_vision_loop,
+            daemon=True,
+            name="autofdx-deploy-vision",
+        )
+        vision_thread.start()
 
+        try:
+            while monotonic() < outer_deadline:
+                self.state.check_input()
+
+                now = monotonic()
+                elapsed = max(0.0, now - loop_start)
+                ideal_cumulative = min(float(rotation_target_dx), velocity_px_per_sec * elapsed)
+                target_int = min(rotation_target_dx, int(ideal_cumulative))
+                delta = target_int - cumulative_dx
+                if delta > 0:
+                    # 落后时连续微步追平，避免 10s 内走不满一整圈。
+                    chase_budget = max(max_step_px * 8, int(velocity_px_per_sec * 0.05))
+                    while delta > 0 and chase_budget > 0:
+                        step = min(max_step_px, delta, chase_budget)
+                        _send_dx_micro(step)
+                        chase_budget -= step
+                        delta = target_int - cumulative_dx
+
+                if now - last_click_t >= click_interval_sec:
+                    # 点击期间循环停在这里，视角不再继续转，避免边转边点被游戏当成拖动。
+                    self._left_click_sendinput()
+                    last_click_t = monotonic()
+
+                with vision_lock:
+                    if vision_state["start"]:
+                        start_seen = True
+                    if vision_state["both"]:
+                        log(C.MV002, reason="ok_mid_try")
+                        return True, True
+
+                self.state.wait_input(loop_tick_sec)
+        finally:
+            vision_stop.set()
+            vision_thread.join(timeout=0.05)
+
+        self.state.check_input()
         rem = rotation_target_dx - cumulative_dx
         if rem > 0:
             _send_dx_micro(rem)
@@ -664,7 +793,7 @@ class GameActions:
             if hit:
                 log(C.RS001, ok=1)
                 return True
-            sleep(max(0.01, float(poll_interval_sec)))
+            self.state.wait_input(max(0.01, float(poll_interval_sec)))
         log(C.RS001, ok=0)
         return False
 
@@ -679,6 +808,8 @@ class GameActions:
         """
         ws = max(1.0, float(timeout_sec))
         log(C.DP001, ws=ws, mode="start_recover")
+        self._move_cursor_to_game_center()
+        self.state.wait_input(0.05)
         self._left_click()
         deadline = monotonic() + ws
         start_seen = False
@@ -690,7 +821,7 @@ class GameActions:
             if has_start and has_recover:
                 log(C.DP002, mode="start_recover")
                 return True, True
-            sleep(max(0.01, float(poll_interval_sec)))
+            self.state.wait_input(max(0.01, float(poll_interval_sec)))
 
         if start_seen:
             log(C.DP003, reason="no_recover", ws=ws)
@@ -707,8 +838,10 @@ class GameActions:
         done_map = self.config.get("calibration_done", {})
         if not bool(done_map.get(key, False)):
             return None
-        rect_map = self.config.get("calibration_rects", {})
-        norm = rect_map.get(key)
+        norm = self.layout.rect(key)
+        if norm is None:
+            rect_map = self.config.get("calibration_rects", {})
+            norm = rect_map.get(key)
         if (not isinstance(norm, list)) or len(norm) != 4:
             return None
         x1, y1, x2, y2 = self.window_service.denormalize_region(norm)
@@ -725,7 +858,7 @@ class GameActions:
         key = "special_action_button"
         if not bool(self.config.get("calibration_done", {}).get(key, False)):
             return None
-        norm = self.config.get("calibration_rects", {}).get(key)
+        norm = self.layout.rect(key) or self.config.get("calibration_rects", {}).get(key)
         if (not isinstance(norm, list)) or len(norm) != 4:
             return None
         x1, y1, x2, y2 = self.window_service.denormalize_region(norm)
@@ -1010,39 +1143,30 @@ class GameActions:
             interval = 0.08
         return max(1, count), max(0.04, interval)
 
-    def press_main_keyboard_one_after_delay(self, delay_sec=0.5, abort_check=None):
+    def press_main_keyboard_one_after_delay(self, delay_sec=0.5, abort_check=None, token=None):
         """
         延迟后连按主键盘「1」（非小键盘），默认 3 次、间隔极短去抖。
         - abort_check：返回 True 时取消；延迟与各次按键之间均会二次校验。
         """
-        total = max(0.0, float(delay_sec))
-        deadline = monotonic() + total
-        while monotonic() < deadline:
-            if abort_check and abort_check():
-                return False
-            sleep(0.02)
-        if abort_check and abort_check():
-            return False
-
-        repeat_count, repeat_interval = self._special_action_key_repeat_settings()
-        inp = self._inp()
         try:
-            if inp is not None:
-                return inp.press_after_delay(
-                    "1",
-                    0.0,
-                    abort_check=abort_check,
-                    repeat=repeat_count,
-                    interval=repeat_interval,
-                )
-            for i in range(repeat_count):
-                if abort_check and abort_check():
-                    return False
-                keyboard.press_and_release("1")
-                if i < repeat_count - 1:
-                    sleep(repeat_interval)
-            log(C.SA004, n=repeat_count, interval=repeat_interval)
-            return True
+            with self.state.input_session(token=token):
+                deadline = monotonic() + max(0.0, float(delay_sec))
+                while monotonic() < deadline:
+                    if abort_check and abort_check():
+                        return False
+                    self.state.wait_input(min(0.02, deadline - monotonic()))
+                repeat_count, repeat_interval = self._special_action_key_repeat_settings()
+                for i in range(repeat_count):
+                    if abort_check and abort_check():
+                        return False
+                    if not self.press_key("1"):
+                        return False
+                    if i < repeat_count - 1:
+                        self.state.wait_input(repeat_interval)
+                log(C.SA004, n=repeat_count, interval=repeat_interval)
+                return True
+        except InputCancelled:
+            return False
         except Exception as exc:
             log(C.SA005, err=exc)
             return False
@@ -1053,7 +1177,7 @@ class GameActions:
         - 延迟 delay_sec 后执行；
         - 在标定记录的坐标处，向下滚动记录距离。
         """
-        action = self.config.get("pull_new_experiment_scroll_action", {})
+        action = self.layout.pull_scroll_action()
         ax = action.get("x", 0.5)
         ay = action.get("y", 0.5)
         # 兼容旧数据：若无 distance_down，则回退读取旧 distance。
@@ -1066,26 +1190,21 @@ class GameActions:
             log(C.SC001, reason="distance_zero")
             return False
         try:
-            sleep(max(0.0, float(delay_sec)))
+            self.state.wait_input(float(delay_sec))
             x, y = self.window_service.denormalize_point([ax, ay])
             self._move_to(x, y)
-            inp = self._inp()
             total_units = max(0, int(round(distance * 10.0)))
             full_steps = total_units // 10
             remain_units = total_units % 10
             for _ in range(full_steps):
-                if inp is not None:
-                    inp.scroll(-10, x, y)
-                else:
-                    pyautogui.scroll(-10)
-                sleep(0.005)
+                self.scroll(-10, x, y)
+                self.state.wait_input(0.005)
             if remain_units > 0:
-                if inp is not None:
-                    inp.scroll(-remain_units, x, y)
-                else:
-                    pyautogui.scroll(-remain_units)
+                self.scroll(-remain_units, x, y)
             log(C.SC001, x=ax, y=ay, down=distance)
             return True
+        except InputCancelled:
+            raise
         except Exception as exc:
             log(C.SC001, ok=0, err=exc)
             return False
@@ -1098,6 +1217,8 @@ class GameActions:
         """
         ws = max(1.0, float(wait_start_sec))
         log(C.DP001, ws=ws, mode="start_only")
+        self._move_cursor_to_game_center()
+        self.state.wait_input(0.05)
         self._left_click()
         if self.wait_start_button(timeout_sec=ws):
             log(C.DP002, mode="start_only")
@@ -1111,14 +1232,14 @@ class GameActions:
         该方法用于“点赞用户按钮”的节奏控制，避免点击过快导致漏触发。
         """
         self._move_to(x, y)
-        sleep(0.08)
+        self.state.wait_input(0.08)
         for i in range(count):
             self._left_click()
             if i < count - 1:
-                sleep(interval_sec)
+                self.state.wait_input(interval_sec)
 
     def give(self):
-        points = self.config.get("like_points", [])
+        points = self.layout.points("like_points")
         # 点位顺序约定：
         # [0..2] = 用户1/2/3
         # [3..5] = 点赞用户1/2/3
@@ -1134,12 +1255,12 @@ class GameActions:
 
             # 第一步：点击“用户N”一次（按你的要求去掉去抖双击）。
             self._click_with_interval(user_x, user_y, count=1, interval_sec=0.12)
-            sleep(0.15)
+            self.state.wait_input(0.15)
 
             # 第二步：点击“点赞用户N”三次（略增到 120ms 间隔）。
             self._click_with_interval(like_x, like_y, count=3, interval_sec=0.12)
-            sleep(0.15)
+            self.state.wait_input(0.15)
 
             # 第三步：继续点击“点赞用户N”三次（略增到 220ms 间隔）。
             self._click_with_interval(like_x, like_y, count=3, interval_sec=0.22)
-            sleep(0.18)
+            self.state.wait_input(0.18)
