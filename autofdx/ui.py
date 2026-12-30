@@ -14,10 +14,12 @@ import cv2
 import numpy as np
 
 from .capture import shared_capture
-from .layout_adapt import LayoutAdapter, save_layout_profile_from_config
+from .layout_adapt import LayoutAdapter, PROFILE_WIDTH, save_layout_profile_from_config
 from .config import APP_VERSION
 from .config import CALIBRATION_ITEMS
+from .config import EXPERIMENT_RESET_TEMPLATE
 from .config import PROJECT_ROOT
+from .config import SCENE_MARKER_KEYS
 from .config import UPDATE_CHECK_GITHUB_REPO
 from . import log_codes as C
 from .reference_layout import REFERENCE_PULL_DISTANCE_DOWN
@@ -60,13 +62,13 @@ def _draw_like_pool_annulus_on_canvas(canvas, x1, y1, x2, y2, rw, outer_color="#
 class CalibrationOverlay:
     """单项标定层：按标定类型绘制矩形或圆点。"""
 
-    def __init__(self, root, config_store, state, window_service, replay_scroll=None):
+    def __init__(self, root, config_store, state, window_service, replay_scroll=None, *, layout=None):
         self.root = root
         self.config_store = config_store
         self.state = state
         self.window_service = window_service
         self.replay_scroll = replay_scroll
-        self.layout = LayoutAdapter(window_service)
+        self.layout = layout if layout is not None else LayoutAdapter(window_service)
         self.win = None
         self.canvas = None
         self.item_key = None
@@ -746,6 +748,9 @@ class CalibrationOverlay:
 
         x1, y1, x2, y2 = self.rect
         self.canvas.create_rectangle(x1, y1, x2, y2, outline="#00ff88", width=3)
+        if self.item_key == EXPERIMENT_RESET_TEMPLATE:
+            cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+            self.canvas.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, fill="#f59e0b", outline="")
         self._draw_label_outside([x1, y1, x2, y2], self.item_label)
 
     def clamp(self):
@@ -972,7 +977,8 @@ class CalibrationOverlay:
             nx = px / self.game_width
             ny = py / self.game_height
             norm = [nx, ny, nx, ny]
-        self.config["calibration_rects"][self.item_key] = norm
+        if self.item_key != EXPERIMENT_RESET_TEMPLATE:
+            self.config["calibration_rects"][self.item_key] = norm
         self._sync_start_finish_shared_rect(norm)
         if self._is_like_item():
             self._sync_like_column_x(norm[0])
@@ -993,6 +999,9 @@ class CalibrationOverlay:
             "cum2",
             "cum_single",
             "finish",
+            EXPERIMENT_RESET_TEMPLATE,
+            "game_pause_menu",
+            "game_settings",
             "experiment_selected_flag",
             "recover_stamina_button",
             "stamina_insufficient_icon",
@@ -1001,7 +1010,7 @@ class CalibrationOverlay:
             "special_action_button",
             "bar_female",
             "bar_male",
-            # 身体部位：保存条带模板图，供「实验是否选定」时检测条是否消失。
+            # 身体部位：保存条带模板供预览和场景辅助判断。
             "body_part_switch",
         )
         screenshot = None
@@ -1022,6 +1031,9 @@ class CalibrationOverlay:
             "cum2",
             "cum_single",
             "finish",
+            EXPERIMENT_RESET_TEMPLATE,
+            "game_pause_menu",
+            "game_settings",
             "experiment_selected_flag",
             "recover_stamina_button",
             "stamina_insufficient_icon",
@@ -1031,12 +1043,32 @@ class CalibrationOverlay:
             "body_part_switch",
         ):
             crop = screenshot[y1:y2, x1:x2]
+            if self.item_key == EXPERIMENT_RESET_TEMPLATE and not crop.size:
+                self.win.deiconify()
+                self.state.set_status("重置按钮标定框为空，请重新框选")
+                return
             if crop.size > 0:
+                # 场景锚点按统一参考宽度保存，运行时由 LayoutAdapter 缩回游戏尺寸。
+                if self.item_key in SCENE_MARKER_KEYS and self.game_width != PROFILE_WIDTH:
+                    scale = PROFILE_WIDTH / self.game_width
+                    h, w = crop.shape[:2]
+                    crop = cv2.resize(crop, (max(1, round(w * scale)), max(1, round(h * scale))))
                 file_name = f"custom_{self.item_key}.png"
                 rel_path = str(Path("assets") / "templates" / file_name)
-                cv2.imwrite(str(PROJECT_ROOT / rel_path), crop)
+                try:
+                    saved = cv2.imwrite(str(PROJECT_ROOT / rel_path), crop)
+                except (cv2.error, OSError):
+                    saved = False
+                if not saved:
+                    self.win.deiconify()
+                    self.state.set_status(f"无法保存「{self.item_label}」模板，请重新标定")
+                    return
                 self.config["custom_templates"][self.item_key] = rel_path
                 self.config["template_regions"][self.item_key] = norm
+                if self.item_key == EXPERIMENT_RESET_TEMPLATE:
+                    self.config["calibration_rects"][self.item_key] = norm
+                    nx1, ny1, nx2, ny2 = norm
+                    self.config["experiment_reset_points"] = [[(nx1 + nx2) / 2, (ny1 + ny2) / 2]]
         # 女进度条：bar_regions 供 detect_bars 裁切；bar_profiles 仍写入备查（运行时女/男填充率已改用固定红色掩膜）。
         elif self.item_key == "bar_female":
             self.config["bar_regions"]["bar1"] = norm
@@ -1131,12 +1163,12 @@ class CalibrationOverlay:
 class AllCalibrationOverlay:
     """F12 调试叠加层：绘制所有标定框/点位。"""
 
-    def __init__(self, root, config_store, state, window_service):
+    def __init__(self, root, config_store, state, window_service, *, layout=None):
         self.root = root
         self.config_store = config_store
         self.state = state
         self.window_service = window_service
-        self.layout = LayoutAdapter(window_service)
+        self.layout = layout if layout is not None else LayoutAdapter(window_service)
         self.win = None
         self.canvas = None
 
@@ -1227,6 +1259,12 @@ class AllCalibrationOverlay:
                 self._draw_label_outside(bbox, label, color)
                 continue
             self.canvas.create_rectangle(x1, y1, x2, y2, outline=color, width=3)
+            if key == EXPERIMENT_RESET_TEMPLATE and done_map.get(key):
+                points = self.layout.points("experiment_reset_points", width, height)
+                points = points or self.config.get("experiment_reset_points", [])
+                if points:
+                    cx, cy = int(points[0][0] * width), int(points[0][1] * height)
+                    self.canvas.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, fill="#f59e0b", outline="")
             self._draw_label_outside([x1, y1, x2, y2], label, color)
         # 实验卡片点位（若存在）附加绘制
         if (not selected_set) or ("experiment_switch" in selected_set):
@@ -1248,7 +1286,7 @@ class AllCalibrationOverlay:
                     self.canvas.create_text(px + 8, py - 10, anchor="nw", text=str(idx), fill="#38bdf8")
 
 
-def launch_floating_window(config_store, state, window_service, replay_scroll=None):
+def launch_floating_window(config_store, state, window_service, replay_scroll=None, *, layout=None):
     """Run the floating console on the Tk thread."""
     identify_console_app()
     root = tk.Tk()
@@ -1284,8 +1322,10 @@ def launch_floating_window(config_store, state, window_service, replay_scroll=No
     auto_refill_stamina_var = tk.BooleanVar(value=bool(config_store.data.get("auto_refill_stamina_enabled", False)))
     # True=Beta 通道（含 GitHub 预发布）；False=仅正式版 Release。
     update_beta_var = tk.BooleanVar(value=(config_store.data.get("update_channel", "release") == "beta"))
-    overlay = CalibrationOverlay(root, config_store, state, window_service, replay_scroll=replay_scroll)
-    all_overlay = AllCalibrationOverlay(root, config_store, state, window_service)
+    if layout is None:
+        layout = LayoutAdapter(window_service)
+    overlay = CalibrationOverlay(root, config_store, state, window_service, replay_scroll=replay_scroll, layout=layout)
+    all_overlay = AllCalibrationOverlay(root, config_store, state, window_service, layout=layout)
     selector_win = None
     selector_vars = {}
     save_pos_after_id = None
@@ -1418,28 +1458,6 @@ def launch_floating_window(config_store, state, window_service, replay_scroll=No
         if request is not state.resume_requested:
             return
         handled_resume = request
-        if (config_store.data.get("experiment_switch_enabled")
-                and not config_store.data.get("single_cum_mode_enabled")):
-            missing = []
-            done_map = config_store.data.get("calibration_done", {})
-            required = [
-                ("recover_stamina_button", "恢复体力按钮"),
-                ("experiment_switch", "实验卡片"),
-                ("body_part_switch", "身体部位"),
-            ]
-            for key, label in required:
-                if not bool(done_map.get(key, False)):
-                    missing.append(label)
-
-            if len(config_store.data.get("experiment_points", [])) != 12 and "实验卡片" not in missing:
-                missing.append("实验卡片")
-            if len(config_store.data.get("body_part_points", [])) != 7 and "身体部位" not in missing:
-                missing.append("身体部位")
-
-            if missing:
-                state.finish_resume(request, f"实验切换缺少标定: {'、'.join(missing)}", success=False)
-                apply_pause_ui_text()
-                return
         if tries == 4:
             collapse_expanded_subpanels()
         try:

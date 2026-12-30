@@ -1,0 +1,480 @@
+{
+  "window_title": "FallenDoll",
+  "template_match": {
+    "default_threshold": 0.95,
+    "scales": [
+      0.8,
+      0.9,
+      1.0,
+      1.1,
+      1.2
+    ]
+  },
+  "template_thresholds": {
+    "start": 0.95,
+    "finish": 0.95,
+    "cum1": 0.95,
+    "cum2": 0.95,
+    "cum_single": 0.95,
+    "experiment_selected_flag": 0.95,
+    "recover_stamina_button": 0.95,
+    "stamina_insufficient_icon": 0.95,
+    "stamina_supplement_button": 0.95,
+    "sensitive_progress_bar": 0.95,
+    "special_action_button": 0.95,
+    "body_part_switch": 0.95
+  },
+  "template_search_margin": 40,
+  "template_regions": {
+    "start": [
+      0.205078125,
+      0.8291666666666667,
+      0.232421875,
+      0.8631944444444445
+    ],
+    "cum2": [
+      0.203515625,
+      0.7291666666666666,
+      0.250390625,
+      0.78125
+    ],
+    "sensitive_progress_bar": [
+      0.069140625,
+      0.73125,
+      0.184765625,
+      0.7381944444444445
+    ],
+    "finish": [
+      0.204296875,
+      0.8284722222222223,
+      0.23359375,
+      0.8652777777777778
+    ],
+    "recover_stamina_button": [
+      0.158984375,
+      0.7666666666666667,
+      0.16875,
+      0.7840277777777778
+    ],
+    "special_action_button": [
+      0.178125,
+      0.66875,
+      0.190625,
+      0.6916666666666667
+    ],
+    "body_part_switch": [
+      0.15,
+      0.7381944444444445,
+      0.3390625,
+      0.7854166666666667
+    ],
+    "experiment_selected_flag": [
+      0.6125,
+      0.6548611111111111,
+      0.625,
+      0.6791666666666667
+    ]
+  },
+  "bar_regions": {
+    "bar1": [
+      0.069140625,
+      0.7506944444444444,
+      0.184765625,
+      0.7576388888888889
+    ],
+    "bar2": [
+      0.069140625,
+      0.84375,
+      0.184765625,
+      0.8506944444444444
+    ]
+  },
+  "bar_profiles": {
+    "bar1": {
+      "hsv": [
+        100,
+        7,
+        111
+      ],
+      "tol": [
+        15,
+        80,
+        80
+      ]
+    },
+    "bar2": {
+      "hsv": [
+        100,
+        7,
+        111
+      ],
+      "tol": [
+        15,
+        80,
+        80
+      ]
+    }
+  },
+  "scroll_region": [
+    0.9390625,
+    0.9055555555555556,
+    0.966796875,
+    0.9395833333333333
+  ],
+  "safe_move_point": [
+    0.95,
+    0.92
+  ],
+  "ui_window_pos": [
+    896,
+    22
+  ],
+  "ui_window_size": [
+    780,
+    180
+  ],
+  "ui_window_expanded_size": [
+    780,
+    500
+  ],
+  "custom_templates": {
+    "start": "assets\\templates\\custom_start.png",
+    "cum2": "assets\\templates\\custom_cum2.png",
+    "sensitive_progress_bar": "assets\\templates\\custom_sensitive_progress_bar.png",
+    "finish": "assets\\templates\\custom_finish.png",
+    "recover_stamina_button": "assets\\templates\\custom_recover_stamina_button.png",
+    "special_action_button": "assets\\templates\\custom_special_action_button.png",
+    "body_part_switch": "assets\\templates\\custom_body_part_switch.png",
+    "experiment_selected_flag": "assets\\templates\\custom_experiment_selected_flag.png"
+  },
+  "pull_new_experiment_scroll_action": {
+    "x": 0.8578125,
+    "y": 0.19583333333333333,
+    "distance_down": 100.0
+  },
+  "like_points": [
+    [
+      0.158984375,
+      0.18263888888888888
+    ],
+    [
+      0.163671875,
+      0.28125
+    ],
+    [
+      0.1625,
+      0.3451388888888889
+    ],
+    [
+      0.0640625,
+      0.22152777777777777
+    ],
+    [
+      0.065234375,
+      0.28958333333333336
+    ],
+    [
+      0.062890625,
+      0.35625
+    ]
+  ],
+  "like_pool_ring_width_ratio": 0.14,
+  "like_pool_blue_full_threshold": 0.9,
+  "experiment_points": [
+    [
+      0.487890625,
+      0.2826388888888889
+    ],
+    [
+      0.59296875,
+      0.2826388888888889
+    ],
+    [
+      0.6984375,
+      0.2826388888888889
+    ],
+    [
+      0.803515625,
+      0.2826388888888889
+    ],
+    [
+      0.487890625,
+      0.5319444444444444
+    ],
+    [
+      0.59296875,
+      0.5319444444444444
+    ],
+    [
+      0.6984375,
+      0.5319444444444444
+    ],
+    [
+      0.803515625,
+      0.5319444444444444
+    ],
+    [
+      0.487890625,
+      0.78125
+    ],
+    [
+      0.59296875,
+      0.78125
+    ],
+    [
+      0.6984375,
+      0.78125
+    ],
+    [
+      0.803515625,
+      0.78125
+    ]
+  ],
+  "current_experiment": [
+    1,
+    1
+  ],
+  "experiment_hex_points": [],
+  "current_hex_experiment": [
+    1,
+    1
+  ],
+  "body_part_points": [
+    [
+      0.15,
+      0.7618055555555555
+    ],
+    [
+      0.181640625,
+      0.7618055555555555
+    ],
+    [
+      0.212890625,
+      0.7618055555555555
+    ],
+    [
+      0.24453125,
+      0.7618055555555555
+    ],
+    [
+      0.276171875,
+      0.7618055555555555
+    ],
+    [
+      0.307421875,
+      0.7618055555555555
+    ],
+    [
+      0.3390625,
+      0.7618055555555555
+    ]
+  ],
+  "current_body_part": 1,
+  "like_enabled": true,
+  "like_force_next": false,
+  "experiment_switch_enabled": true,
+  "single_cum_mode_enabled": false,
+  "auto_refill_stamina_enabled": false,
+  "stall_recovery_rescue_enabled": true,
+  "stall_recovery_esc_attempts_before_rescue": 3,
+  "stall_recovery_rescue_keys": [
+    "j",
+    "k"
+  ],
+  "stall_recovery_rescue_mode": "alternate",
+  "special_action_poll_interval_sec": 0.04,
+  "special_action_press_delay_sec": 0.06,
+  "special_action_key_repeat_count": 3,
+  "special_action_key_repeat_interval_sec": 0.08,
+  "special_action_trigger_cooldown_sec": 0.55,
+  "special_action_sensitive_max": 0.77,
+  "special_action_sensitive_rise_min": 0.02,
+  "special_action_post_rise_delay_sec": 3.0,
+  "special_action_red_threshold": 0.4,
+  "special_action_red_blob_min_ratio": 0.22,
+  "special_action_sens_ema_alpha": 0.4,
+  "special_action_rise_stall_sec": 12.0,
+  "special_action_phase_warmup_sec": 1.2,
+  "finish_wait_timeout_sec": 20.0,
+  "finish_wait_esc_max": 30,
+  "deploy_move_duration_sec": 10.0,
+  "deploy_move_click_interval_sec": 0.036,
+  "deploy_move_loop_tick_sec": 0.004,
+  "deploy_move_max_step_px": 10,
+  "deploy_move_poll_interval_sec": 0.08,
+  "deploy_move_speed_multiplier": 2.0,
+  "overlay_dx_hook_enabled": false,
+  "update_channel": "release",
+  "calibration_done": {
+    "start": true,
+    "cum2": true,
+    "cum_single": false,
+    "finish": true,
+    "experiment_selected_flag": true,
+    "recover_stamina_button": true,
+    "stamina_insufficient_icon": false,
+    "stamina_supplement_button": false,
+    "use_gel_confirm": false,
+    "sensitive_progress_bar": true,
+    "special_action_button": true,
+    "pull_new_experiment_scroll": true,
+    "experiment_switch": true,
+    "body_part_switch": true,
+    "bar_female": true,
+    "bar_male": true,
+    "scroll_area": true,
+    "like1": true,
+    "like2": true,
+    "like3": true,
+    "like4": true,
+    "like5": true,
+    "like6": true,
+    "like_pool": true
+  },
+  "calibration_rects": {
+    "start": [
+      0.205078125,
+      0.8291666666666667,
+      0.232421875,
+      0.8631944444444445
+    ],
+    "cum2": [
+      0.203515625,
+      0.7291666666666666,
+      0.250390625,
+      0.78125
+    ],
+    "cum_single": [
+      0.45,
+      0.82,
+      0.55,
+      0.89
+    ],
+    "finish": [
+      0.204296875,
+      0.8284722222222223,
+      0.23359375,
+      0.8652777777777778
+    ],
+    "experiment_selected_flag": [
+      0.6125,
+      0.6548611111111111,
+      0.625,
+      0.6791666666666667
+    ],
+    "recover_stamina_button": [
+      0.158984375,
+      0.7666666666666667,
+      0.16875,
+      0.7840277777777778
+    ],
+    "stamina_insufficient_icon": [
+      0.82,
+      0.7,
+      0.9,
+      0.78
+    ],
+    "stamina_supplement_button": [
+      0.82,
+      0.62,
+      0.96,
+      0.7
+    ],
+    "use_gel_confirm": [
+      0.5,
+      0.5,
+      0.5,
+      0.5
+    ],
+    "sensitive_progress_bar": [
+      0.069140625,
+      0.73125,
+      0.184765625,
+      0.7381944444444445
+    ],
+    "special_action_button": [
+      0.178125,
+      0.66875,
+      0.190625,
+      0.6916666666666667
+    ],
+    "pull_new_experiment_scroll": [
+      0.8578125,
+      0.19583333333333333,
+      0.8578125,
+      0.19583333333333333
+    ],
+    "experiment_switch": [
+      0.487890625,
+      0.2826388888888889,
+      0.803515625,
+      0.78125
+    ],
+    "body_part_switch": [
+      0.15,
+      0.7381944444444445,
+      0.3390625,
+      0.7854166666666667
+    ],
+    "bar_female": [
+      0.069140625,
+      0.7506944444444444,
+      0.184765625,
+      0.7576388888888889
+    ],
+    "bar_male": [
+      0.069140625,
+      0.84375,
+      0.184765625,
+      0.8506944444444444
+    ],
+    "scroll_area": [
+      0.9390625,
+      0.9055555555555556,
+      0.966796875,
+      0.9395833333333333
+    ],
+    "like1": [
+      0.158984375,
+      0.18263888888888888,
+      0.158984375,
+      0.18263888888888888
+    ],
+    "like2": [
+      0.163671875,
+      0.28125,
+      0.163671875,
+      0.28125
+    ],
+    "like3": [
+      0.1625,
+      0.3451388888888889,
+      0.1625,
+      0.3451388888888889
+    ],
+    "like4": [
+      0.0640625,
+      0.22152777777777777,
+      0.0640625,
+      0.22152777777777777
+    ],
+    "like5": [
+      0.065234375,
+      0.28958333333333336,
+      0.065234375,
+      0.28958333333333336
+    ],
+    "like6": [
+      0.062890625,
+      0.35625,
+      0.062890625,
+      0.35625
+    ],
+    "like_pool": [
+      0.9,
+      0.025,
+      0.998828125,
+      0.07847222222222222
+    ]
+  }
+}

@@ -118,7 +118,7 @@ class EmergencyStopTests(unittest.TestCase):
         state.manual_pause = False
         store = SimpleNamespace(data=build_default_config())
         game = Mock()
-        game.has_body_part_switch_visible.return_value = False
+        game.has_experiment_panel.return_value = False
         engine = automation.AutomationEngine(store, state, Mock(), Mock(), game)
         engine._ensure_experiment_switch_ready = Mock(return_value=True)
         engine._deploy_current_experiment_card = Mock(side_effect=[InputCancelled(), True])

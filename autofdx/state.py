@@ -22,7 +22,7 @@ class RuntimeState:
         self.cum_mode = 2
         self.op_time = time()
         self.current_status = "init"
-        # 画面页面推断（主页 / 非主页），由 automation 线程周期性更新。
+        # 画面阶段由场景识别更新，与脚本的 current_status 分开。
         self.scene_label = "—"
         self.scene_matched_templates = []
         # 启动默认暂停，避免脚本一打开就接管鼠标。
@@ -36,6 +36,7 @@ class RuntimeState:
         self.calibration_active = False
         self.focus_console_requested = False
         self.resume_requested = None
+        self.resume_generation = 0
         self.preview_requested = threading.Event()
         # 标记“刚完成标定，等待用户点击继续运行”。
         self.calibration_updated = False
@@ -108,6 +109,7 @@ class RuntimeState:
             if success and not (self.pending_calibration or self.calibration_active or self.stop_requested):
                 self.cancel_inputs()
                 self.calibration_updated = False
+                self.resume_generation += 1
                 self._manual_pause = False
             return True
 

@@ -6,10 +6,11 @@ import cv2
 import numpy as np
 
 from .capture import shared_capture
-from .config import PROJECT_ROOT, TEMPLATES_DIR
+from .config import EXPERIMENT_RESET_TEMPLATE, PROJECT_ROOT, TEMPLATES_DIR
 from .layout_adapt import LayoutAdapter
 from . import log_codes as C
 from .run_log import log, log_debug
+from .scene import classify_scene
 
 # 同一识别周期内复用整窗帧：主循环、特殊动作线程、女条监测会叠在一起读画面。
 FRAME_MAX_AGE_SEC = 0.03
@@ -34,6 +35,9 @@ HOME_PAGE_PROBE_TEMPLATES = (
     "special_action_button",
     "body_part_switch",
     "sensitive_progress_bar",
+)
+SCENE_TEMPLATES = (
+    "game_pause_menu", "game_settings", EXPERIMENT_RESET_TEMPLATE, *HOME_PAGE_PROBE_TEMPLATES
 )
 
 HOME_PAGE_TEMPLATE_SHORT = {
@@ -176,7 +180,7 @@ class VisionService:
 
         for scale in self._ordered_scales():
             x, y = template.shape[0:2]
-            scaled = cv2.resize(template, (max(1, int(y * scale)), max(1, int(x * scale))))
+            scaled = cv2.resize(template, (max(1, round(y * scale)), max(1, round(x * scale))))
             if scaled.shape[0] > img_gray.shape[0] or scaled.shape[1] > img_gray.shape[1]:
                 continue
             res = cv2.matchTemplate(img_gray, scaled, cv2.TM_CCOEFF_NORMED)
@@ -286,8 +290,10 @@ class VisionService:
                 return crop
         return self._grab_window_rect_bgr(x1, y1, x2, y2)
 
-    def match(self, template_name, ac=None, search_norm_rect=None, search_margin=None):
-        _left, _top, width, height = self.window_service.get_window_region()
+    def match(self, template_name, ac=None, search_norm_rect=None, search_margin=None, *, frame=None):
+        _left, _top, width, height = (
+            frame[2] if frame is not None else self.window_service.get_window_region()
+        )
         template_path = self.get_template_path(template_name)
         template = self._load_template_gray_cached(template_path)
         if template is None:
@@ -325,7 +331,7 @@ class VisionService:
             sx2 = min(width, x2 + margin)
             sy2 = min(height, y2 + margin)
             if sx2 > sx1 and sy2 > sy1:
-                cached = self._peek_cached_frame()
+                cached = frame if frame is not None else self._peek_cached_frame()
                 if cached is not None:
                     local_gray = cached[1][sy1:sy2, sx1:sx2]
                 else:
@@ -363,7 +369,7 @@ class VisionService:
                 return None
 
         # 未标定区域时，才回退到全窗口匹配（兼容首次使用）。
-        _bgr, img_gray, _region = self._grab_window_frame()
+        _bgr, img_gray, _region = frame if frame is not None else self._grab_window_frame()
         global_center, global_val = self._match_with_template(img_gray, template, max(0.75, ac * 0.95), 0, 0)
         if global_center is not None:
             if self.runtime_state.debug:
@@ -419,7 +425,7 @@ class VisionService:
         mask2 = cv2.inRange(hsv, np.array([168, 55, 50]), np.array([179, 255, 255]))
         return cv2.bitwise_or(mask1, mask2)
 
-    def _like_pool_capture_crop(self):
+    def _like_pool_capture_crop(self, frame=None):
         """截取赞池标定外接矩形；返回 (crop_bgr, ox, oy, ow, oh)。"""
         outer = self.layout.rect("like_pool")
         if outer is None:
@@ -427,7 +433,7 @@ class VisionService:
             outer = rects.get("like_pool")
         if not isinstance(outer, (list, tuple)) or len(outer) != 4:
             return None
-        _left, _top, w, h = self.window_service.get_window_region()
+        _left, _top, w, h = frame[2] if frame is not None else self.window_service.get_window_region()
         nx1, ny1, nx2, ny2 = outer
         ox1 = int(min(nx1, nx2) * w)
         oy1 = int(min(ny1, ny2) * h)
@@ -439,7 +445,10 @@ class VisionService:
         if ow < 4 or oh < 4:
             return None
         try:
-            crop = self.crop_window_bgr(ox1, oy1, ox2, oy2)
+            crop = (
+                frame[0][oy1:oy2, ox1:ox2] if frame is not None
+                else self.crop_window_bgr(ox1, oy1, ox2, oy2)
+            )
         except Exception:
             return None
         if crop is None or crop.size == 0:
@@ -758,14 +767,14 @@ class VisionService:
             return 0
         return int(np.count_nonzero((red > 0) & inner))
 
-    def is_like_pool_present(self):
+    def is_like_pool_present(self, frame=None):
         """
         赞池 UI 是否出现在当前画面（主页必备，判定严于充能统计）：
         须检测到足够强的红心，且圆环结构或环内蓝色占比达标。
         """
         if not bool(self.config.get("calibration_done", {}).get("like_pool", False)):
             return False
-        captured = self._like_pool_capture_crop()
+        captured = self._like_pool_capture_crop(frame)
         if captured is None:
             return False
         crop, _ox, _oy, ow, oh = captured
@@ -799,6 +808,55 @@ class VisionService:
         has_blue = blue_ratio >= HOME_PAGE_LIKE_POOL_RING_BLUE_RATIO_MIN
 
         return has_heart and (has_ring or has_blue)
+
+    @staticmethod
+    def _has_thin_bar_track(gray, height):
+        """短而细的轨道：至少一对平行、方向相反的水平边缘。空条也可命中。"""
+        if gray.shape[0] < 4 or gray.shape[1] < 14:
+            return False
+        vertical_edges = np.diff(gray.astype(np.int16), axis=0)
+        rising = vertical_edges >= 12
+        falling = vertical_edges <= -12
+        # 阈值按宽度而非画面颜色；忽略轨道两端和中间的小刻度。
+        for spacing in range(1, min(height + 2, len(vertical_edges))):
+            light = rising[:-spacing] & falling[spacing:]
+            dark = falling[:-spacing] & rising[spacing:]
+            if max(np.mean(light, axis=1).max(), np.mean(dark, axis=1).max()) >= 0.62:
+                return True
+        return False
+
+    def _has_calibrated_bar_track(self, frame):
+        _bgr, gray, (_left, _top, width, height) = frame
+        for slot in _BAR_SLOT_CALIB_KEY:
+            if not self._progress_bar_calibrated(slot):
+                continue
+            norm = self._default_progress_bar_norm(slot)
+            if norm is None:
+                continue
+            x1, y1, x2, y2 = (int(v * dim) for v, dim in zip(norm, (width, height, width, height)))
+            if x2 <= x1 or y2 <= y1:
+                continue
+            # 不在整个面板找横线，只在已标定的细条附近找成对边缘。
+            band = y2 - y1
+            margin = max(2, min(5, band // 2))
+            crop = gray[max(0, y1 - margin):min(height, y2 + margin), max(0, x1):min(width, x2)]
+            if band <= max(4, int(height * 0.016)) and self._has_thin_bar_track(crop, band):
+                return True
+        return False
+
+    def observe_scene(self, *, after_climax=False):
+        """用一张新帧判定界面，避免切画面过程中把不同帧的按钮拼在一起。"""
+        frame = self._grab_window_frame(force=True)
+        matched = frozenset(
+            name for name in SCENE_TEMPLATES
+            if self._template_file_exists(name) and self.match(name, frame=frame) is not None
+        )
+        progress = "sensitive_progress_bar" in matched or self._has_calibrated_bar_track(frame)
+        scene = classify_scene(
+            matched, like_pool=not matched and not progress and self.is_like_pool_present(frame),
+            progress=progress, after_climax=after_climax,
+        )
+        return scene, matched
 
     def detect_home_page(self):
         """

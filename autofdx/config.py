@@ -21,11 +21,17 @@ UPDATE_MANIFEST_BRANCHES = ("main", "master")
 # 可选：任意 HTTPS 上托管的清单 JSON（格式同 version_manifest.json）。优先于 raw/jsDelivr。
 UPDATE_MANIFEST_OVERRIDE_URL = ""
 
+EXPERIMENT_RESET_TEMPLATE = "experiment_reset_button"
+SCENE_MARKER_KEYS = frozenset((EXPERIMENT_RESET_TEMPLATE, "game_pause_menu", "game_settings"))
+
 CALIBRATION_ITEMS = [
     ("start", "开始按钮"),
     ("cum2", "高潮按钮"),
     ("cum_single", "单高潮按钮"),
     ("finish", "再来一次按钮"),
+    (EXPERIMENT_RESET_TEMPLATE, "实验重置按钮"),
+    ("game_pause_menu", "游戏暂停菜单"),
+    ("game_settings", "游戏设置页"),
     ("experiment_selected_flag", "实验选定标志"),
     ("recover_stamina_button", "恢复体力按钮"),
     # 自动补充体力专用：框1=体力不足时的图标；框2=独立「补充体力」按钮（勿与主流程「恢复体力按钮」混用）。
@@ -75,7 +81,7 @@ def build_default_config():
             "stamina_supplement_button": 0.95,
             "sensitive_progress_bar": 0.95,
             "special_action_button": 0.95,
-            # 身体部位条：用于实验切换时检测「条是否消失」。
+            # 身体部位条：辅助识别及预览；选卡以实验选定标志确认为准。
             "body_part_switch": 0.95,
         },
         "template_search_margin": 40,
@@ -165,11 +171,15 @@ def build_default_config():
         # 在线更新通道：release=仅正式版 GitHub Release（及无 Release 时的正式 tag）；beta=含预发布。
         "update_channel": "release",
         "calibration_done": build_default_done_flags(),
+        "experiment_reset_points": [],
         "calibration_rects": {
             "start": [0.35, 0.82, 0.45, 0.89],
             "cum2": [0.45, 0.82, 0.55, 0.89],
             "cum_single": [0.45, 0.82, 0.55, 0.89],
             "finish": [0.55, 0.82, 0.65, 0.89],
+            EXPERIMENT_RESET_TEMPLATE: [0.84, 0.076, 0.87, 0.12],
+            "game_pause_menu": [0.33, 0.53, 0.44, 0.605],
+            "game_settings": [0.38, 0.175, 0.62, 0.208],
             # 实验选定标志：和开始按钮同类，保存模板图与匹配区域。
             "experiment_selected_flag": [0.03, 0.02, 0.10, 0.12],
             # 恢复体力按钮：模板匹配项，保存模板图与匹配区域。

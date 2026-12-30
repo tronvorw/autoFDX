@@ -6,7 +6,9 @@ import keyboard
 import pyautogui
 
 from . import log_codes as C
-from .run_log import log, log_debug
+from .config import CALIBRATION_ITEMS, EXPERIMENT_RESET_TEMPLATE
+from .run_log import log, log_debug, log_status
+from .scene import BLOCKING_SCENES, Scene, describe_scene
 from .state import InputCancelled
 
 # 女进度条停滞：建立基线后，若连续该秒数内女条（b1）无有效增长则触发停滞（秒）。
@@ -41,6 +43,10 @@ START_CLICK_FAIL_RECOVERY_THRESHOLD = 10
 # 高潮后等待「再来一次/结束」按钮：超过该秒数仍不出现则 ESC 直到看到开始或结束按钮。
 FINISH_WAIT_TIMEOUT_SEC = 20.0
 FINISH_WAIT_ESC_MAX = 30
+STARTUP_RETURN_ESC_LIMIT = 6
+STARTUP_RETURN_SCENES = frozenset((
+    Scene.FINISHED, Scene.READY, Scene.DEPLOYED, Scene.PREVIEW, Scene.PANEL, Scene.MENU,
+))
 
 
 def _sleep_interruptible(total_sec, state, step_sec=0.05):
@@ -91,6 +97,7 @@ class AutomationEngine:
         self._experiment_switch_bootstrapped = False
         self._experiment_card_index = self._read_card_index_from_config()
         self._experiment_first_stage_done = False
+        self._experiment_reset_ready_at = None
         # 当前使用的身体部位点位号（仅取 2 或 5）；首次启动固定使用 2 号。
         self._current_body_part_index = 2
         # 实验切换模式下的“当前实验已运行次数”计数器：
@@ -99,12 +106,16 @@ class AutomationEngine:
         # 满 5 次后的延迟切换请求：
         # 置位后在“开始按钮再次出现”时，先等待 2s 再切换下一实验。
         self._switch_after_five_on_start_pending = False
-        # 标记“本轮已由其他流程提前按过 E 打开面板”，
-        # 供 _run_experiment_switch_bootstrap 的重入路径去重使用，避免重复按 E。
-        self._experiment_panel_preopened = False
         self._deployment_pending = False
+        self._deployment_rejected = False
+        self._adopted_untracked_round = False
+        self._startup_return_pending = False
+        self._switch_target_pending = False
         self._round_phase = "start"
-        self._recheck_round_phase = False
+        self._handled_resume_generation = 0
+        self._resume_finish_pending = False
+        self._after_climax = False
+        self._climax_wait_until = 0.0
         # F2 手动切换意图：
         # True 表示“用户已按 F2，且当前已暂停；当用户恢复后，应立即调起下一实验切换”。
         # 该标记只负责“恢复后立即切换”的一次性触发，执行后会立刻清零。
@@ -144,7 +155,8 @@ class AutomationEngine:
         self._special_action_phase_token = 0
         self._special_action_expected_token = 0
         self._special_action_diag_last_ts = {}
-        self._scene_poll_last_mono = 0.0
+        self._scene_monitor = None
+        self._scene_stop = threading.Event()
         # 降低 pyautogui 全局动作间隔，避免滚轮动作被库默认节流。
         # 调整为 0：进一步提升连续滚轮吞吐，解决“滚动距离/次数偏小”的问题。
         pyautogui.PAUSE = 0
@@ -177,20 +189,148 @@ class AutomationEngine:
     def _get_bar_ratios(self):
         return self.vision_service.detect_bars()
 
-    def _poll_home_page_scene(self):
-        """周期性探测是否处于主页，并写入 state.scene_label 供悬浮窗展示。"""
-        now = monotonic()
-        if now - self._scene_poll_last_mono < 1.0:
-            return
-        self._scene_poll_last_mono = now
+    def _observe_game_scene(self):
         try:
-            is_home, matched, blockers = self.vision_service.detect_home_page()
-            self.state.scene_label = self.vision_service.format_home_page_scene_label(
-                is_home, matched, blockers
-            )
-            self.state.scene_matched_templates = list(matched)
+            return self.vision_service.observe_scene(after_climax=self._after_climax)
         except Exception:
-            self.state.scene_label = "页面未知"
+            return Scene.UNKNOWN, frozenset()
+
+    def _scene_monitor_loop(self):
+        last_phase = None
+        while not self._scene_stop.is_set():
+            if self.state.calibration_active or self.state.show_all_calibration_overlay:
+                self.state.scene_label = "标定中"
+                self.state.scene_matched_templates = []
+                last_phase = None
+            else:
+                scene, matched = self._observe_game_scene()
+                phase, condition = describe_scene(scene, matched, rejected=self._deployment_rejected)
+                self.state.scene_label = phase
+                self.state.scene_matched_templates = sorted(matched)
+                if phase != last_phase:
+                    log_status(f"【{condition}】-当前处于【{phase}】")
+                    last_phase = phase
+            self._scene_stop.wait(0.7)
+
+    def _settled_scene(self, *, timeout=1.3, expected=None):
+        """控制决策从新画面确认两次，不复用悬浮窗显示的快照。"""
+        deadline = monotonic() + timeout
+        previous = Scene.UNKNOWN
+        while monotonic() < deadline:
+            self.state.check_input()
+            scene, matched = self._observe_game_scene()
+            self.state.check_input()
+            if (
+                scene is not Scene.UNKNOWN and scene is previous
+                and (expected is None or scene in expected)
+            ):
+                return scene, matched
+            previous = scene
+            self.state.wait_input(0.14)
+        return Scene.UNKNOWN, frozenset()
+
+    def _pause_for_scene(self, message):
+        self.state.check_input()
+        self.state.log(message)
+        self.state.emergency_pause(message, focus=False)
+        return False
+
+    def _click_visible_climax(self, matched):
+        preferred = f"cum{self.state.cum_mode}"
+        key = next((name for name in (preferred, "cum2", "cum1", "cum_single") if name in matched), None)
+        if key is None:
+            return False
+        clicked = self.actions.cum_single() if key == "cum_single" else self.actions.cum(key)
+        if clicked:
+            self._runtime_total_cum_successes += 1
+            if self._experiment_switch_bootstrapped and self._experiment_cycle_count == 4:
+                self._runtime_total_five_round_experiments += 1
+            self._mark_climax_clicked()
+            self._round_phase = "finish"
+            self.state.log("恢复：点击高潮")
+            self._print_runtime_experiment_stats()
+        return clicked
+
+    def _mark_climax_clicked(self):
+        self._after_climax = True
+        self._climax_wait_until = monotonic() + FINISH_WAIT_TIMEOUT_SEC
+
+    def _waiting_on_playback(self, scene):
+        return scene is Scene.PLAYBACK or (
+            self._after_climax and scene in (Scene.DEPLOYED, Scene.UNKNOWN)
+            and monotonic() < self._climax_wait_until
+        )
+
+    def _reconcile_resume_scene(self, experiment_switch_enabled, generation):
+        """恢复旧任务之前先看画面；等待中和未知场景不发送输入。"""
+        self.state.set_status("正在识别恢复后的游戏阶段")
+        scene, matched = self._settled_scene()
+        if scene in BLOCKING_SCENES:
+            return self._pause_for_scene(f"当前是{scene.value}，请返回实验界面后继续")
+
+        if scene is Scene.CLIMAX:
+            self._click_visible_climax(matched)
+            return False  # 等待下一帧确定点击后的场景；不重放旧动作。
+        if self._waiting_on_playback(scene):
+            self.state.log("等待播片结束")
+            self.state.wait_input(0.35)
+            return False
+        startup_handoff = (
+            experiment_switch_enabled and not self._experiment_first_stage_done
+            and (not self._experiment_switch_bootstrapped or self._adopted_untracked_round)
+            and not (self._switch_target_pending or self._deployment_pending)
+        )
+        if startup_handoff and scene is Scene.DEPLOYED:
+            self.state.log("启动：实验已部署，等待可确认的操作阶段")
+            self.state.wait_input(0.35)
+            return False
+        if startup_handoff and scene is Scene.READY and self._after_climax:
+            if monotonic() >= self._climax_wait_until:
+                return self._pause_for_scene("启动：未确认当前实验的结束按钮，请检查游戏界面后继续")
+            self.state.log("启动：等待当前实验结束")
+            self.state.wait_input(0.35)
+            return False
+
+        self._resume_finish_pending = scene is Scene.FINISHED
+        if scene in (Scene.HOME, Scene.PANEL, Scene.PREVIEW):
+            # 画面已离开上一回合。保留目标卡号、不沿用滚轮或结束操作。
+            self._after_climax = False
+            self._round_phase = "start"
+            self._experiment_switch_bootstrapped = False
+            self._adopted_untracked_round = False
+            continuing_selection = experiment_switch_enabled and (
+                self._deployment_pending or self._switch_target_pending
+            )
+            if scene is Scene.PREVIEW and not continuing_selection:
+                self._deployment_pending = False
+                self.state.log("恢复：部署手动选定的实验")
+                if self.actions.deploy_experiment_with_retry():
+                    # 下一次按实际画面接回；不知道是哪张卡，不把它记进自动换卡。
+                    return False
+                return self._pause_for_scene("未确认手动选定的实验已部署")
+            if scene is not Scene.PREVIEW:
+                self._deployment_pending = False
+            if scene is Scene.PANEL and not experiment_switch_enabled:
+                return self._pause_for_scene("当前是实验面板；请在游戏内选择并部署实验")
+        elif scene in (Scene.READY, Scene.RUNNING, Scene.FINISHED):
+            self._after_climax = False
+            self._round_phase = {
+                Scene.READY: "start", Scene.RUNNING: "cum", Scene.FINISHED: "finish",
+            }[scene]
+            if experiment_switch_enabled and not self._experiment_switch_bootstrapped:
+                if self._switch_target_pending or (self._deployment_pending and scene is Scene.READY):
+                    # 交给部署验收，不能把缺恢复体力的卡直接当成验收成功。
+                    pass
+                else:
+                    self._deployment_pending = False
+                    self._adopted_untracked_round = True
+                    self._experiment_switch_bootstrapped = True
+        else:
+            return self._pause_for_scene(f"无法确认下一步（{scene.value}），请调整游戏画面后继续")
+
+        self._handled_resume_generation = generation
+        self.state.log(f"恢复阶段：{scene.value}")
+        return True
 
     def _special_action_should_abort(self):
         """
@@ -338,7 +478,7 @@ class AutomationEngine:
         """
         单高潮模式（轻量、无固定阶段顺序）：
         - 同一轮内循环检测可点模板；若常规高潮与单高潮同时匹配，**优先点击常规高潮**（cum），再考虑单高潮。
-        - 其次「开始」、最后「再来一次」（点中再来一次则结束本轮）；点赞由主循环内赞池轮询触发，无计次点赞。
+        - 其次「再来一次」、最后「开始」；点赞由主循环内赞池轮询触发，无计次点赞。
         - 不做进度条纠偏、特殊动作、女条停滞。
         - 首次检测到「开始」出现时执行一次自动补体力（与主流程相同），避免每帧重复触发。
         """
@@ -356,24 +496,13 @@ class AutomationEngine:
             if self._wait_if_paused_or_interrupted():
                 return
 
-            # 赞池：任意阶段均可检测（5 秒节流），不依赖 finish。
-            self._poll_like_pool_single_cum()
-
-            if not did_prefill_before_start and self.actions.ready_to_start():
-                self._maybe_auto_refill_stamina_before_start()
-                if self._wait_until_start_visible_again("单高潮模式：等待开始"):
-                    return
-                did_prefill_before_start = True
-
-            if self._wait_if_paused_or_interrupted():
-                return
-
             # 同屏多种按钮可见时的优先级：
             # 1) 常规高潮（cum2 等）与单高潮同时出现时，必须先点常规高潮（仅用 if/elif，不会先走 cum_single）；
-            # 2) 再「开始」；3) 最后「再来一次」（减少误点结束）。
+            # 2) 再「再来一次」；3) 最后「开始」。
             if self.actions.ready_to_cum():
                 clicked = self.actions.cum()
                 if clicked:
+                    self._mark_climax_clicked()
                     self.state.log("单高潮模式：点击高潮")
                     self._runtime_total_cum_successes += 1
                     self._print_runtime_experiment_stats()
@@ -386,6 +515,7 @@ class AutomationEngine:
             if self.actions.ready_to_cum_single():
                 clicked = self.actions.cum_single()
                 if clicked:
+                    self._mark_climax_clicked()
                     self.state.log("单高潮模式：点击单高潮")
                     self._runtime_total_cum_successes += 1
                     self._print_runtime_experiment_stats()
@@ -395,9 +525,28 @@ class AutomationEngine:
                 sleep(0.1)
                 continue
 
+            # 点赞和补体力都排在高潮检测之后。
+            self._poll_like_pool_single_cum()
+            if self.actions.ready_to_finish():
+                clicked = self.actions.finish()
+                if clicked:
+                    self._after_climax = False
+                    self.state.log("单高潮模式：点击再来一次")
+                    return
+                self.state.log("单高潮模式：再来一次按钮点击未确认，重试")
+                sleep(0.12)
+                continue
+
+            if not did_prefill_before_start and self.actions.ready_to_start():
+                self._maybe_auto_refill_stamina_before_start()
+                if self._wait_until_start_visible_again("单高潮模式：等待开始"):
+                    return
+                did_prefill_before_start = True
+
             if self.actions.ready_to_start():
                 clicked = self.actions.start()
                 if clicked:
+                    self._after_climax = False
                     self.state.log("单高潮模式：点击开始")
                     x, y = self.window_service.denormalize_point(self.config_store.data.get("safe_move_point", [0.95, 0.92]))
                     self.actions._move_to(x, y)
@@ -405,15 +554,6 @@ class AutomationEngine:
                     self.state.log("单高潮模式：开始按钮点击未确认，重试")
                     sleep(0.12)
                 sleep(0.2)
-                continue
-
-            if self.actions.ready_to_finish():
-                clicked = self.actions.finish()
-                if clicked:
-                    self.state.log("单高潮模式：点击再来一次")
-                    return
-                self.state.log("单高潮模式：再来一次按钮点击未确认，重试")
-                sleep(0.12)
                 continue
 
             self.state.log("单高潮模式：等待可匹配按钮")
@@ -453,11 +593,12 @@ class AutomationEngine:
         """
         done_map = self.config_store.data.get("calibration_done", {})
         missing = []
-        # 实验是否选定：运行时以「身体部位条是否消失」判定，不再依赖 experiment_selected_flag 模板。
         required_flags = (
             "recover_stamina_button",
             "experiment_switch",
             "body_part_switch",
+            EXPERIMENT_RESET_TEMPLATE,
+            "experiment_selected_flag",
         )
         for key in required_flags:
             if not bool(done_map.get(key, False)):
@@ -467,6 +608,8 @@ class AutomationEngine:
             missing.append("experiment_switch")
         if len(self.config_store.data.get("body_part_points", [])) != 7 and "body_part_switch" not in missing:
             missing.append("body_part_switch")
+        if not self.config_store.data.get("experiment_reset_points") and EXPERIMENT_RESET_TEMPLATE not in missing:
+            missing.append(EXPERIMENT_RESET_TEMPLATE)
         return missing
 
     def _ensure_experiment_switch_ready(self):
@@ -482,22 +625,16 @@ class AutomationEngine:
             return True
 
         self.state.manual_pause = True
-        self.state.set_status("实验切换缺少标定")
+        names = dict(CALIBRATION_ITEMS)
+        self.state.set_status("实验切换缺少标定：" + "、".join(names[key] for key in missing))
         log(C.EX001, missing=",".join(missing))
         return False
 
     def _retry_experiment_panel_and_click_same_card(self, card_index_1based):
-        """
-        当「点击实验卡片后身体部位条仍未消失」时，不一定是卡槽用尽：
-        常见为界面未就绪、动画偏慢、模板瞬时未匹配。
-        本函数：ESC 关闭 → 再按 E 打开面板 → 稍等后再次点击同一张卡片。
-        返回 True 表示再次点击已执行（不保证身体部位条已消失）。
-        """
-        self._press_key("esc")
-        self.state.wait_input(1.0)
-        self.actions.press_experiment_switch_hotkey()
-        self.state.wait_input(1.2)
-        return bool(self.actions.click_experiment_card(card_index_1based))
+        """仅当原面板仍在时才重试同一卡；未知界面不点击。"""
+        return bool(
+            self.actions.has_experiment_panel() and self.actions.click_experiment_card(card_index_1based)
+        )
 
     def _deploy_current_experiment_card(self):
         """
@@ -505,22 +642,27 @@ class AutomationEngine:
         返回 True 表示开始按钮与恢复体力按钮均已就绪。
         """
         self.state.wait_input(1.0)
-        if self.actions.ready_to_start() and self.vision_service.match("recover_stamina_button") is not None:
-            return True
+        if self.actions.ready_to_start():
+            return self.actions.has_recover_stamina_button(timeout_sec=1.0) and bool(self.actions.ready_to_start())
+        if not self.actions.has_experiment_selected_flag():
+            return False
         start_seen, both_ready = self.actions.deploy_and_check_start_recover(timeout_sec=2.0)
         if both_ready:
             self.state.wait_input(1.0)
             return True
         if start_seen:
             return False
-        if self._wait_if_paused_or_interrupted():
+        if self._wait_if_paused_or_interrupted() or not self.actions.has_experiment_selected_flag():
             return False
         log(C.EX007)
+        self.state.set_status("移动视角部署（平滑转圈）")
         mv_start_seen, mv_both = self.actions.move_camera_burst_deploy_check()
         if mv_both:
+            log(C.EX008, reason="ok")
             self.state.wait_input(1.0)
             return True
         if mv_start_seen:
+            log(C.EX008, reason="no_recover")
             return False
         return False
 
@@ -533,25 +675,25 @@ class AutomationEngine:
         cycle_count = self._experiment_cycle_count
         log(C.SR001, n=START_CLICK_FAIL_RECOVERY_THRESHOLD, idx=card_index, marked=cycle_count)
         self.state.set_status("开始按钮失败：重新部署当前实验")
-        self._press_key("esc")
-        self.state.wait_input(1.0)
-        self.actions.press_experiment_switch_hotkey()
-        self.state.wait_input(2.0)
+        if not self._open_experiment_panel():
+            return False
+        self._deployment_pending = True
         if not self.actions.click_experiment_card(card_index):
             log(C.SR003, reason="card_click", idx=card_index)
             return False
         sel_confirm_timeout_sec = 3.5
-        body_part_hidden = self.actions.wait_until_body_part_switch_hidden(timeout_sec=sel_confirm_timeout_sec)
-        if not body_part_hidden:
+        selected = self.actions.wait_experiment_selected_flag(timeout_sec=sel_confirm_timeout_sec)
+        if not selected:
             if not self._retry_experiment_panel_and_click_same_card(card_index):
                 return False
-            body_part_hidden = self.actions.wait_until_body_part_switch_hidden(timeout_sec=sel_confirm_timeout_sec)
-        if not body_part_hidden:
+            selected = self.actions.wait_experiment_selected_flag(timeout_sec=sel_confirm_timeout_sec)
+        if not selected:
             log(C.SR003, reason="body_part", idx=card_index)
             return False
         if not self._deploy_current_experiment_card():
             log(C.SR003, reason="buttons", idx=card_index)
             return False
+        self._deployment_pending = False
         log(C.SR002, idx=card_index)
         return True
 
@@ -562,15 +704,12 @@ class AutomationEngine:
         self._experiment_card_index += 1
         self._save_card_index_to_config(self._experiment_card_index)
         self._experiment_switch_bootstrapped = False
+        self._deployment_pending = False
+        self._switch_target_pending = True
         self._awaiting_first_start_after_redeploy = False
         self._start_click_consecutive_failures = 0
         self._start_click_recovery_marked = False
         self.actions.reset_dynamic_learned_regions()
-        self._press_key("esc")
-        self.state.wait_input(1.0)
-        self.actions.press_experiment_switch_hotkey()
-        self.state.wait_input(1.0)
-        self._experiment_panel_preopened = True
 
     def _move_mouse_to_safe_point_after_start(self):
         x, y = self.window_service.denormalize_point(self.config_store.data.get("safe_move_point", [0.95, 0.92]))
@@ -592,6 +731,7 @@ class AutomationEngine:
                 return False
             clicked = self.actions.start()
             if clicked:
+                self._after_climax = False
                 self._start_click_consecutive_failures = 0
                 self._awaiting_first_start_after_redeploy = False
                 self._start_click_recovery_marked = False
@@ -613,6 +753,8 @@ class AutomationEngine:
                     self._runtime_start_click_recovery_count += 1
                     self._start_click_recovery_marked = True
                     if not self._redeploy_same_experiment_after_start_fail():
+                        if self.state.should_interrupt():
+                            return False
                         log(C.SR003, reason="redeploy_fail_switch")
                         self._switch_next_experiment_after_start_click_fail()
                         return "rebootstrap"
@@ -627,189 +769,100 @@ class AutomationEngine:
             sleep(0.12)
         return True
 
+    def _mark_experiment_reset_clicked(self):
+        self._experiment_reset_ready_at = monotonic() + 1.0
+
     def _run_experiment_switch_bootstrap(self):
-        """
-        实验切换开启后的首次运行流程：
-        1) 按 E -> 点身体部位 2 号（不再点击实验分类）；
-        2) 尝试选定实验卡片（从当前索引开始）；
-        3) 选定后尝试部署；
-        4) 部署失败则切换下一实验并回到步骤 2。
-        """
+        """只在已确认的面板选卡；失败结果与无法确认场景分开处理。"""
         if self._experiment_switch_bootstrapped:
             return True
-
         if not self._ensure_experiment_switch_ready():
             return False
 
         if self._deployment_pending:
-            # 急停后的旧输入序列已作废。若仍在部署，重新识别同一张卡；
-            # 若玩家自己打开了实验列表，就在当前面板重选同一卡。
-            if self.actions.has_body_part_switch_visible():
+            if self.actions.has_experiment_panel():
                 self._deployment_pending = False
-                self._experiment_panel_preopened = True
             else:
                 self.state.set_status("重新检查当前实验部署")
                 if self._deploy_current_experiment_card():
                     self._complete_experiment_deployment()
                     return True
-                self.state.check_input()
-                self._deployment_pending = False
-                self._experiment_card_index += 1
-                self._reopen_experiment_panel_with_esc()
-                self._experiment_panel_preopened = True
-                return False
+                return self._handle_failed_deployment()
 
-        # “首次启动运行”阶段只执行一次；
-        # 后续自动切换实验时，直接回到“尝试选定实验”阶段，不重复按 E/点身体部位。
+        if not self._open_experiment_panel():
+            return False
         if not self._experiment_first_stage_done:
-            self.state.set_status("首次启动运行")
-            # 按需求：首次进入时从实验卡片 1 号点开始。
-            self._experiment_card_index = 1
+            if self._experiment_reset_ready_at is None:
+                self.state.log("首次启动：点击实验重置按钮")
+                if not self.actions.click_experiment_reset(on_clicked=self._mark_experiment_reset_clicked):
+                    return self._pause_for_scene("未能在实验面板点击重置按钮，请检查标定")
+            self.state.set_status("实验重置后等待 1 秒")
+            self.state.wait_input(max(0.0, self._experiment_reset_ready_at - monotonic()))
+            self.state.set_status("首次启动：选择身体部位")
+            if not self._switch_target_pending:
+                self._experiment_card_index = 1
             self._save_card_index_to_config(self._experiment_card_index)
-            self.actions.press_experiment_switch_hotkey()
-            # 按下 E 后延时 1s，再点击身体部位（流程.md 第2条：延时1秒）。
-            self.state.wait_input(1.0)
-            # 身体部位仅使用 2 号与 5 号；首次启动固定先点 2 号。
             if not self.actions.click_body_part(2):
-                self.state.manual_pause = True
-                self.state.set_status("实验切换失败: 身体部位点位不可用")
-                return False
+                return self._pause_for_scene("未能在实验面板选择身体部位 2")
             self._experiment_first_stage_done = True
-        else:
-            # 非首次重入“尝试选定实验”：
-            # - 若前序流程已提前按过 E（例如：5 回合切换/部署失败回退），这里不重复按；
-            # - 否则按一次 E 打开实验面板。
-            if self._experiment_panel_preopened:
-                self._experiment_panel_preopened = False
-            else:
-                self.state.set_status("重新打开实验面板")
-                self.actions.press_experiment_switch_hotkey()
-                # 流程.md 第5条：打开实验面板后等待 1s 再进入尝试选定实验阶段。
-                self.state.wait_input(1.0)
-
-        while (not self.state.stop_requested) and (self.state.pending_calibration is None):
-            if self._wait_if_paused_or_interrupted():
-                return False
-            self.state.set_status("尝试选定实验")
-            if self._experiment_card_index > 12:
-                # 【实验已用尽、12张卡片已全部尝试完毕。
-                if self._current_body_part_index != 5:
-                    self.state.set_status("实验已用尽：切换到身体部位5号")
-                    log(C.EX005, reason="exhausted_body", from_idx=self._current_body_part_index, to=5)
-                    self.actions.click_body_part(2)
-                    self.state.wait_input(0.5)
-                    self.actions.click_body_part(5)
-                    self._current_body_part_index = 5
-                    self._experiment_card_index = 1
-                    self._save_card_index_to_config(self._experiment_card_index)
-                    continue
-                # 5号身体部位：12 张卡仍全部无法确认身体部位条消失，视为本流程结束。
-                self.state.manual_pause = True
-                self.state.set_status("全部实验已完成，程序暂停")
+        if self._experiment_card_index > 12:
+            if self._current_body_part_index == 5:
                 log(C.EX004, reason="all_done", ws=5)
-                return False
+                return self._pause_for_scene("所有卡片已尝试完毕，程序暂停")
+            if not self.actions.click_body_part(2):
+                return self._pause_for_scene("切换身体部位时未确认实验面板")
+            self.state.wait_input(0.5)
+            if not self.actions.click_body_part(5):
+                return self._pause_for_scene("未能在实验面板选择身体部位 5")
+            self._current_body_part_index = 5
+            self._experiment_card_index = 1
 
-            self._save_card_index_to_config(self._experiment_card_index)
-            # 流程.md 第3条：进入【尝试选定实验】后延时 1s 再点击实验卡片。
-            self.state.wait_input(1.0)
-            log(C.EX002, idx=self._experiment_card_index)
-            clicked = self.actions.click_experiment_card(self._experiment_card_index)
-            if not clicked:
-                self.state.manual_pause = True
-                self.state.set_status("实验切换失败: 实验卡片点位不可用")
-                log(C.EX002, reason="no_point", idx=self._experiment_card_index)
-                return False
+        self._save_card_index_to_config(self._experiment_card_index)
+        self.state.set_status("尝试选定实验")
+        self.state.wait_input(1.0)
+        log(C.EX002, idx=self._experiment_card_index)
+        self._deployment_pending = True
+        self._deployment_rejected = False
+        self._switch_target_pending = False
+        if not self.actions.click_experiment_card(self._experiment_card_index):
+            return self._pause_for_scene("未能在确认的实验面板点击目标卡片")
+        if not self.actions.wait_experiment_selected_flag(timeout_sec=3.5):
+            if not (
+                self._retry_experiment_panel_and_click_same_card(self._experiment_card_index)
+                and self.actions.wait_experiment_selected_flag(timeout_sec=3.5)
+            ):
+                return self._pause_for_scene("没有确认实验已选定；目标卡号未变")
 
-            # 流程.md 第3条：点击后检测「身体部位条是否消失」（实验选定后该条通常收起/不可见）。
-            # 原 2s 偏紧；拉长超时并允许重开面板再点同卡一次。
-            sel_confirm_timeout_sec = 3.5
-            body_part_hidden = self.actions.wait_until_body_part_switch_hidden(timeout_sec=sel_confirm_timeout_sec)
-            if not body_part_hidden:
-                log(C.EX002, reason="retry_panel", idx=self._experiment_card_index)
-                if not self._retry_experiment_panel_and_click_same_card(self._experiment_card_index):
-                    self.state.manual_pause = True
-                    self.state.set_status("实验切换失败: 实验卡片点位不可用")
-                    log(C.EX002, reason="retry_fail", idx=self._experiment_card_index)
-                    return False
-                body_part_hidden = self.actions.wait_until_body_part_switch_hidden(timeout_sec=sel_confirm_timeout_sec)
+        self.state.set_status("尝试部署实验")
+        if self._deploy_current_experiment_card():
+            self._complete_experiment_deployment()
+            return True
+        return self._handle_failed_deployment()
 
-            if not body_part_hidden:
-                # 两次尝试后身体部位条仍在：多数为当前卡槽不可用，或「身体部位」模板/阈值需检查。
-                if self._current_body_part_index != 5:
-                    self.state.set_status("实验已用尽：切换到身体部位5号")
-                    log(
-                        C.EX005,
-                        reason="card_body",
-                        idx=self._experiment_card_index,
-                        from_idx=self._current_body_part_index,
-                        to=5,
-                    )
-                    self.actions.click_body_part(2)
-                    self.state.wait_input(0.5)
-                    self.actions.click_body_part(5)
-                    self._current_body_part_index = 5
-                    self._experiment_card_index = 1
-                    self._save_card_index_to_config(self._experiment_card_index)
-                    continue
-                # 5号身体部位仍失败：可能真已无可用实验，也可能是身体部位模板未稳定匹配。
-                self.state.manual_pause = True
-                self.state.set_status("全部实验已完成，程序暂停")
-                log(C.EX004, reason="body5_fail")
-                return False
-
-            # ── 流程.md 第4条：【尝试部署实验】──
-            self._deployment_pending = True
-            self.state.set_status("尝试部署实验")
-            # 流程第1步：进入部署阶段后先延时1秒，再点击鼠标左键。
-            self.state.wait_input(1.0)
-            start_seen, both_ready = self.actions.deploy_and_check_start_recover(timeout_sec=2.0)
-            if both_ready:
-                # 部署成功后先等待 1s，再进入正常运行阶段。
-                self.state.wait_input(1.0)
-                self._complete_experiment_deployment()
-                return True
-            if start_seen:
-                self.state.check_input()
-                self._deployment_pending = False
-                log(C.EX004, reason="no_recover", idx=self._experiment_card_index)
-                self._experiment_card_index += 1
-                self.actions.reset_dynamic_learned_regions()
-                self._reopen_experiment_panel_with_esc()
-                continue
-
-            # ── 流程.md 第5条：开始按钮未出现 →【移动视角部署】5 秒内连续移动视角并左键 ──
-            if not start_seen:
-                if self.state.stop_requested or self.state.pending_calibration is not None:
-                    return False
-                if self._wait_if_paused_or_interrupted():
-                    return False
-                log(C.EX007)
-                self.state.set_status("移动视角部署（平滑转圈）")
-                mv_start_seen, mv_both = self.actions.move_camera_burst_deploy_check()
-                if mv_both:
-                    log(C.EX008, reason="ok")
-                    self.state.wait_input(1.0)
-                    self._complete_experiment_deployment()
-                    return True
-                self.state.check_input()
-                self._deployment_pending = False
-                if mv_start_seen:
-                    log(C.EX008, reason="no_recover")
-                    self._experiment_card_index += 1
-                    self._reopen_experiment_panel_with_esc()
-                    continue
-                # 5 秒内始终未出现开始按钮（或未达到双条件）→ 【切换下一实验】。
-                log(C.EX004, reason="all_fail", idx=self._experiment_card_index)
-                self._experiment_card_index += 1
-                self._reopen_experiment_panel_with_esc()
-                continue
-
+    def _handle_failed_deployment(self):
+        scene, matched = self._settled_scene()
+        if scene is Scene.READY and "recover_stamina_button" in matched:
+            self._complete_experiment_deployment()
+            return True
+        if scene not in (Scene.READY, Scene.PREVIEW):
+            return self._pause_for_scene("未确认部署结果，保留当前卡号")
+        self._deployment_rejected = scene is Scene.READY
+        if self._deployment_rejected:
+            self.state.set_status("已部署但未通过验收：未识别到恢复体力")
+        log(C.EX004, reason="no_recover" if self._deployment_rejected else "all_fail", idx=self._experiment_card_index)
+        self._deployment_pending = False
+        self._experiment_card_index += 1
+        self._switch_target_pending = True
+        self.actions.reset_dynamic_learned_regions()
         return False
 
     def _complete_experiment_deployment(self):
         self.state.check_input()
         self.actions.reset_dynamic_learned_regions()
         self._deployment_pending = False
+        self._deployment_rejected = False
+        self._adopted_untracked_round = False
+        self._switch_target_pending = False
         self._experiment_switch_bootstrapped = True
         self._experiment_cycle_count = 0
         self._round_phase = "start"
@@ -960,7 +1013,10 @@ class AutomationEngine:
         - 打上“恢复后立即切换下一实验”的一次性标记；
         - 用户恢复（通常按 F1）后，主循环会优先执行切换分支。
         """
-        experiment_switch_enabled = bool(self.config_store.data.get("experiment_switch_enabled", False))
+        experiment_switch_enabled = (
+            bool(self.config_store.data.get("experiment_switch_enabled", False))
+            and not self._single_cum_mode_enabled()
+        )
         self.state.emergency_pause("F2 已暂停", focus=False)
         if not experiment_switch_enabled:
             # 未开启实验切换时不保留待切换标记，避免恢复后触发无意义分支。
@@ -1021,78 +1077,35 @@ class AutomationEngine:
 
         threading.Thread(target=replay, daemon=True, name="autofdx-calibration-scroll").start()
 
-    def _esc_until_recover_stamina_button_hidden(self):
-        """
-        F2→F1 时首次 ESC 已用于「退出当前实验」之后调用。
-
-        若画面上仍能模板匹配到主流程的「恢复体力按钮」（recover_stamina_button），
-        说明仍停留在需继续按 ESC 逐层返回的界面；先短暂延迟再判图，然后循环 ESC，
-        直至该按钮不再出现——视为已回到脚本认知中的「大厅/列表」侧，再继续后续按 E 等步骤。
-
-        注意：此处不使用「体力补充按钮（独立）」stamina_supplement_button，与自动补体力那条链路区分。
-
-        未标定该模板或缺少模板文件时静默跳过，不阻塞切换流程。
-        """
-        done = self.config_store.data.get("calibration_done", {})
-        if not bool(done.get("recover_stamina_button")):
-            return
-        # 给界面动画/叠层一拍时间，避免首帧误判。
-        sleep(0.45)
-        max_extra_esc = 60
-        for round_idx in range(max_extra_esc):
-            if self.state.stop_requested or self.state.pending_calibration is not None:
-                return
-            if self.state.manual_pause:
-                return
-            try:
-                still = self.vision_service.match("recover_stamina_button") is not None
-            except FileNotFoundError:
-                return
-            if not still:
-                if round_idx > 0:
-                    log(C.HK003, reason="recover_hidden")
-                return
-            if round_idx == 0:
-                log(C.HK003, reason="esc_loop")
-            self.state.set_status("F2切换：ESC 返回中（恢复体力按钮仍可见）")
-            self._press_key("esc")
-            sleep(0.38)
-
-        log(C.HK003, reason="esc_max", n=max_extra_esc)
-
     def _switch_next_experiment_after_f2_resume(self):
-        """
-        仅用于 F2 场景下“恢复后立即切换下一实验”：
-        - 实验卡片顺延一次；
-        - 实验计数清零；
-        - 不等待 2s，直接执行【切换下一实验】定义动作：
-          ESC ->（若恢复体力按钮仍可见则间歇 ESC 直至消失）-> 延迟 1000ms -> E -> 等待 1s；
-        - 标记面板已预开，避免 bootstrap 重复按 E。
-        """
+        """只提交一次换卡意图；由场景导航进入真正的面板。"""
         self._experiment_cycle_count = 0
         self._experiment_card_index += 1
+        self._switch_after_five_on_start_pending = False
         self._experiment_switch_bootstrapped = False
+        self._startup_return_pending = False
+        self._adopted_untracked_round = False
+        self._switch_target_pending = True
         self.actions.reset_dynamic_learned_regions()
         self.state.set_status("F2恢复后：切换下一实验")
-        self._press_key("esc")
-        # 首次 ESC 后若仍卡在带「恢复体力按钮」的界面，继续 ESC 直到回到大厅认知态。
-        self._esc_until_recover_stamina_button_hidden()
-        sleep(1.0)
-        self.actions.press_experiment_switch_hotkey()
-        sleep(1.0)
-        self._experiment_panel_preopened = True
 
-    def _reopen_experiment_panel_with_esc(self):
-        """
-        仅用于“正常 5 回合切换实验”前的动作（流程.md 的6、5条）：
-        按 ESC 退出当前实验；
-        延迟 1s 后按 E 打开实验面板；
-        最后再等待 1s，交由后续流程进入“尝试选定实验”阶段。
-        """
-        self._press_key("esc")
-        self.state.wait_input(1.0)
-        self.actions.press_experiment_switch_hotkey()
-        self.state.wait_input(1.0)
+    def _open_experiment_panel(self):
+        scene, matched = self._settled_scene()
+        if scene is Scene.CLIMAX:
+            self._click_visible_climax(matched)
+            return False
+        if self._waiting_on_playback(scene):
+            self.state.wait_input(0.35)
+            return False
+        if scene in (Scene.PREVIEW, Scene.READY, Scene.FINISHED, Scene.DEPLOYED, Scene.RUNNING):
+            self._press_key("esc")
+            scene, _ = self._settled_scene(timeout=2.5, expected=(Scene.HOME, Scene.PANEL))
+        if scene is Scene.HOME:
+            self.actions.press_experiment_switch_hotkey()
+            scene, _ = self._settled_scene(timeout=3.0, expected=(Scene.PANEL,))
+        if scene is Scene.PANEL:
+            return True
+        return self._pause_for_scene("未确认实验配置面板；请在游戏中打开面板再继续")
 
     def _special_action_visible_for_stall(self):
         """特殊动作按钮是否可见（模板或变红），用于女条停滞武装/恢复。"""
@@ -1778,32 +1791,103 @@ class AutomationEngine:
         except Exception:
             pass
 
+    def _switch_after_completed_rounds(self):
+        if self._experiment_card_index == 12:
+            if not self._open_experiment_panel():
+                return
+            log(C.EX006)
+            if not self.actions.has_experiment_panel():
+                self._pause_for_scene("换页前实验面板已离开")
+                return
+            if not self.actions.replay_pull_new_experiment_scroll_action(delay_sec=0.0):
+                self._pause_for_scene("未能滚动换页，请检查滚动标定")
+                return
+            self._experiment_card_index = 9
+        else:
+            self._experiment_card_index += 1
+            log(C.EX005, idx=self._experiment_card_index)
+        self._switch_after_five_on_start_pending = False
+        self._experiment_switch_bootstrapped = False
+        self._switch_target_pending = True
+        self._experiment_cycle_count = 0
+        self._save_card_index_to_config(self._experiment_card_index)
+
+    def _complete_startup_return(self):
+        generation = self.state.resume_generation
+        self.state.check_input()
+        self._startup_return_pending = False
+        self._adopted_untracked_round = False
+        self._experiment_switch_bootstrapped = False
+        self._after_climax = False
+        self._resume_finish_pending = False
+        self._round_phase = "start"
+        self._handled_resume_generation = generation
+        self.state.log("已返回主页面，开始实验初始化")
+
+    def _return_home_after_startup_round(self):
+        """只在收尾已确认后按 Esc，并在每次按键前确认仍处于可返回的画面。"""
+        self.state.set_status("启动前实验已结束：按 Esc 返回主页面")
+        for attempt in range(STARTUP_RETURN_ESC_LIMIT + 1):
+            scene, _ = self._settled_scene(timeout=2.2)
+            if scene is Scene.HOME:
+                self._complete_startup_return()
+                return
+            if scene not in STARTUP_RETURN_SCENES or attempt == STARTUP_RETURN_ESC_LIMIT:
+                self._pause_for_scene(f"尚未返回主页面（{scene.value}），请手动返回后继续")
+                return
+            self._press_key("esc")
+            self.state.wait_input(0.45)
+
+    def _finish_startup_round(self):
+        """接管的现有回合，只运行到结束按钮，不点击「再来一次」。"""
+        scene, matched = self._settled_scene()
+        if scene is Scene.FINISHED:
+            self._startup_return_pending = True
+            self._after_climax = False
+            self._return_home_after_startup_round()
+        elif scene is Scene.HOME:
+            self._complete_startup_return()
+        elif scene is Scene.CLIMAX:
+            self._click_visible_climax(matched)
+        elif scene is Scene.RUNNING:
+            self._after_climax = False
+            self._round_phase = "cum"
+        elif self._waiting_on_playback(scene) or scene is Scene.DEPLOYED or (
+            scene is Scene.READY and self._after_climax and monotonic() < self._climax_wait_until
+        ):
+            self.state.log("启动：等待当前实验结束")
+            self.state.wait_input(0.35)
+        else:
+            self._pause_for_scene(f"未确认当前实验结束（{scene.value}），请检查游戏界面后继续")
+
     def loop_once(self):
-        # 单高潮模式优先级最高：开启后仅保留“开始/单高潮/再来一次”三按钮流程（赞池轮询仅在其中生效）。
-        if self._single_cum_mode_enabled():
-            self._round_phase = "start"
-            self._run_single_cum_mode_once()
-            return
-
-        # —— 以下为【主模式】loop_once：点赞在成功点击「再来一次」后由 _maybe_like_after_finish_main() 处理。 ——
-
+        single_cum = self._single_cum_mode_enabled()
         experiment_switch_enabled = bool(self.config_store.data.get("experiment_switch_enabled", False))
-        # F2 一次性“恢复后切换”入口：
-        # 该分支优先级最高，确保恢复后先切换，再决定是否进入主流程。
-        if self._f2_pending_switch_after_resume:
+        generation = self.state.resume_generation
+        if single_cum:
+            self._f2_pending_switch_after_resume = False
+        if self._f2_pending_switch_after_resume and not single_cum:
             if not experiment_switch_enabled:
-                # 若恢复前用户关闭了开关，则取消这次待切换请求，避免误动作。
                 self._f2_pending_switch_after_resume = False
                 self.state.set_status("F2待切换取消：实验切换未开启")
-                sleep(0.2)
                 return
             if not self._ensure_experiment_switch_ready():
-                sleep(0.2)
                 return
             self._deployment_pending = False
             self._round_phase = "start"
-            self._switch_next_experiment_after_f2_resume()
             self._f2_pending_switch_after_resume = False
+            self._handled_resume_generation = generation
+            self._switch_next_experiment_after_f2_resume()
+            return
+        if experiment_switch_enabled and not single_cum and self._startup_return_pending:
+            self._return_home_after_startup_round()
+            return
+        if generation != self._handled_resume_generation:
+            if not self._reconcile_resume_scene(experiment_switch_enabled and not single_cum, generation):
+                return
+        if single_cum:
+            self._round_phase = "start"
+            self._run_single_cum_mode_once()
             return
 
         if not experiment_switch_enabled:
@@ -1811,69 +1895,44 @@ class AutomationEngine:
             self._experiment_switch_bootstrapped = False
             self._experiment_card_index = self._read_card_index_from_config()
             self._experiment_first_stage_done = False
+            self._experiment_reset_ready_at = None
+            self._startup_return_pending = False
+            self._adopted_untracked_round = False
             self._experiment_cycle_count = 0
             self._current_body_part_index = 2
             self._switch_after_five_on_start_pending = False
             self._deployment_pending = False
+            self._switch_target_pending = False
         else:
-            if not self._ensure_experiment_switch_ready():
-                sleep(0.2)
-                return
-            if not self._run_experiment_switch_bootstrap():
-                sleep(0.2)
-                return
-            # 满 5 次后不立刻切换，等"开始按钮出现"再等待 2s，然后按点位号分支处理。
             if self._switch_after_five_on_start_pending:
-                self.state.set_status("5次完成：等待开始按钮后切换")
-                while not self.actions.ready_to_start():
-                    if self._wait_if_paused_or_interrupted():
-                        return
-                    sleep(0.2)
-                sleep(2.0)
-                self._switch_after_five_on_start_pending = False
-                self._experiment_switch_bootstrapped = False
-
-                if self._experiment_card_index == 12:
-                    # 流程.md 【当页实验全部完成】：
-                    # 当前实验是本页最后一个（点位号=12），需先退出实验面板，
-                    # 拉出新实验滚动，再将点位号置为9，重新进入【尝试选定实验】。
-                    self.state.set_status("当页实验全部完成：拉出新实验")
-                    log(C.EX006)
-                    self._press_key("esc")
-                    sleep(1.0)
-                    self.actions.press_experiment_switch_hotkey()
-                    sleep(1.0)
-                    # 拉出新实验滚动，将下一页实验列表推入视野。
-                    self.actions.replay_pull_new_experiment_scroll_action(delay_sec=0.0)
-                    # 下次从第9个实验卡片开始选定。
-                    self._experiment_card_index = 9
-                    self._experiment_cycle_count = 0
-                    self._save_card_index_to_config(self._experiment_card_index)
-                    # 面板已在上方按 E 打开，告知 bootstrap 不要重复按 E。
-                    self._experiment_panel_preopened = True
-                else:
-                    # 流程.md 【切换下一实验】（点位号≠12）：
-                    # 点赞已在每轮回合结束（再来一次后）处理；此处直接执行切换。
-                    self.state.set_status("实验5次完成，执行切换实验")
-                    log(C.EX005, idx=self._experiment_card_index + 1)
-                    self._experiment_card_index += 1
-                    self._experiment_cycle_count = 0
-                    self._reopen_experiment_panel_with_esc()
-                    # 标记本轮已按过 E，避免下次进入 bootstrap 重复按键。
-                    self._experiment_panel_preopened = True
+                scene, matched = self._settled_scene()
+                if scene is Scene.CLIMAX:
+                    self._click_visible_climax(matched)
+                    return
+                if scene in (Scene.READY, Scene.PANEL, Scene.HOME):
+                    if scene is Scene.READY:
+                        self.state.wait_input(2.0)
+                    self._switch_after_completed_rounds()
+                    return
+                if scene not in (Scene.RUNNING, Scene.FINISHED):
+                    self.state.wait_input(0.25)
+                    return
+                self._round_phase = "cum" if scene is Scene.RUNNING else "finish"
+            if not self._experiment_switch_bootstrapped and not self._run_experiment_switch_bootstrap():
                 return
 
-        if self._recheck_round_phase:
-            if self.actions.ready_to_finish():
-                self._round_phase = "finish"
-            elif self.actions.ready_to_cum():
-                self._round_phase = "cum"
-            elif self.actions.ready_to_start():
-                self._round_phase = "start"
-            self._recheck_round_phase = False
+        startup_round = (
+            experiment_switch_enabled and self._adopted_untracked_round
+            and not self._experiment_first_stage_done
+        )
+        # 未知卡号的手动实验可继续跑当前回合，但不计入目标卡的自动换卡。
+        experiment_switch_enabled = experiment_switch_enabled and not self._adopted_untracked_round
         if self._round_phase == "start":
             while not self.actions.ready_to_start():
                 if self._wait_if_paused_or_interrupted():
+                    return
+                if startup_round:
+                    self._handled_resume_generation = -1
                     return
                 self.state.log("等待开始")
                 self.state.wait_input(0.2)
@@ -1890,6 +1949,9 @@ class AutomationEngine:
             if not self._run_cum_phase(experiment_switch_enabled):
                 return
             self._round_phase = "finish"
+        if startup_round:
+            self._finish_startup_round()
+            return
         self._run_finish_phase(experiment_switch_enabled)
         self._round_phase = "start"
 
@@ -1944,6 +2006,12 @@ class AutomationEngine:
                     # - b1 = 女进度条（原上方进度条）
                     # - b2 = 男进度条（原下方进度条）
                     if now >= next_balance_check_at:
+                        if self._adopted_untracked_round and not self._experiment_first_stage_done:
+                            scene, _ = self._observe_game_scene()
+                            if scene in BLOCKING_SCENES or scene in (Scene.CLIMAX, Scene.FINISHED, Scene.HOME):
+                                # 只用这一帧通知主流程复查；不在纠偏循环里发送新的阶段动作。
+                                self._handled_resume_generation = -1
+                                return False
                         b1, b2 = self._get_bar_ratios()
                         # EMA：用平滑后的填充率算 diff，抑制单帧跳变导致的纠偏方向抖动。
                         if bar_fill_ema_b1 is None:
@@ -2030,6 +2098,7 @@ class AutomationEngine:
                 self.actions.wait(0.12)
                 continue
             self.state.log("点击高潮")
+            self._mark_climax_clicked()
             # 累计统计：每次确认成功的高潮点击；第 5 次成功高潮（且已开启实验切换、本卡已跑完前 4 回合）计为一个「5回合」实验单元。
             self._runtime_total_cum_successes += 1
             if experiment_switch_enabled and self._experiment_cycle_count == 4:
@@ -2041,18 +2110,25 @@ class AutomationEngine:
         return True
 
     def _run_finish_phase(self, experiment_switch_enabled):
-        finish_wait = self._wait_for_finish_button_with_esc_recovery()
-        if finish_wait == "interrupted":
-            return
-        if finish_wait == "start":
-            self.state.log("结束等待超时：已看到开始按钮")
-            return
+        resumed_finish = self._resume_finish_pending
+        self._resume_finish_pending = False
+        if not resumed_finish:
+            finish_wait = self._wait_for_finish_button_with_esc_recovery()
+            if finish_wait == "interrupted":
+                return
+            if finish_wait == "start":
+                self.state.log("结束等待超时：已看到开始按钮")
+                return
 
         finish_missing_checks = 0
         while True:
             if self._wait_if_paused_or_interrupted():
                 return
             if not self.actions.ready_to_finish():
+                if resumed_finish:
+                    # 恢复时识别的结束画面已经改变。回到场景分流，不走旧的 ESC 恢复链。
+                    self._handled_resume_generation = -1
+                    return
                 # 进入结束阶段后，不能因单帧模板 miss 就直接推进到下一轮；
                 # 只有开始按钮出现，才说明“再来一次/结束”阶段已经真正结束。
                 if self.actions.ready_to_start():
@@ -2070,6 +2146,7 @@ class AutomationEngine:
                 self.actions.wait(0.12)
                 continue
             self.state.log("点击结束")
+            self._after_climax = False
             self._round_phase = "start"
             self.actions.wait(0.2)
             # 主模式：再来一次成功后检测赞池一次（或消费 like_force_next）。
@@ -2092,13 +2169,17 @@ class AutomationEngine:
         self._start_scroll_worker()
         self._start_female_bar_monitor()
         self._start_special_action_monitor()
+        self._scene_stop.clear()
+        self._scene_monitor = threading.Thread(
+            target=self._scene_monitor_loop, daemon=True, name="autofdx-scene-monitor"
+        )
+        self._scene_monitor.start()
         # 原固定 sleep(2) 会在用户立刻关闭窗口时仍阻塞 2 秒，延迟释放热键与退出。
         _sleep_interruptible(2.0, self.state)
         if not self.state.stop_requested and self.state.current_status == "init":
             self.state.set_status("初始化完成")
         try:
             while not self.state.stop_requested:
-                self._poll_home_page_scene()
                 if self.state.should_interrupt():
                     # 分段睡眠，便于 stop_requested 后尽快结束循环
                     _sleep_interruptible(0.2, self.state)
@@ -2108,7 +2189,7 @@ class AutomationEngine:
                     with self.state.input_session():
                         self.loop_once()
                 except InputCancelled:
-                    self._recheck_round_phase = True
+                    continue
                 except Exception as exc:
                     if self.state.should_interrupt():
                         continue
@@ -2128,4 +2209,6 @@ class AutomationEngine:
             self._stop_scroll_worker()
             self._stop_female_bar_monitor()
             self._stop_special_action_monitor()
+            self._scene_stop.set()
+            self._scene_monitor.join(timeout=0.5)
             self._unregister_hotkeys()

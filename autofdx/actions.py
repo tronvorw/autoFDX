@@ -9,6 +9,7 @@ import numpy as np
 import pyautogui
 
 from . import log_codes as C
+from .config import EXPERIMENT_RESET_TEMPLATE
 from .run_log import log, log_debug
 from .state import InputCancelled
 
@@ -388,8 +389,8 @@ class GameActions:
 
         return self._click_with_disappear_retry("start", _click_once)
 
-    def cum(self):
-        key = f"cum{self.state.cum_mode}"
+    def cum(self, key=None):
+        key = key or f"cum{self.state.cum_mode}"
 
         def _click_once():
             if self._click_at_match(key) is None:
@@ -453,15 +454,17 @@ class GameActions:
             return None
         return self.window_service.denormalize_point(point)
 
-    def _click_point(self, abs_point):
+    def _click_point(self, abs_point, *, experiment_panel=False):
         """
         对绝对坐标执行一次稳定左键点击。
         统一加入极短停顿，降低“移动与点击竞争”导致的漏触发。
         """
-        if abs_point is None:
+        if abs_point is None or (experiment_panel and not self.has_experiment_panel()):
             return False
         self._move_to(abs_point[0], abs_point[1])
         self.state.wait_input(0.08)
+        if experiment_panel and not self.has_experiment_panel():
+            return False
         self._left_click()
         self.state.wait_input(0.08)
         return True
@@ -471,13 +474,33 @@ class GameActions:
         self.press_key("e")
         self.state.wait_input(0.12)
 
+    def click_experiment_reset(self, *, on_clicked):
+        """只在重置按钮仍可见时点标定坐标；松开鼠标时记录已执行。"""
+        points = self.layout.points("experiment_reset_points") or self.config.get("experiment_reset_points", [])
+        point = self._point_by_1based_index(points, 1)
+        if point is None or not self.has_experiment_panel():
+            return False
+        self._move_to(*point)
+        self.state.wait_input(0.08)
+        if not self.has_experiment_panel():
+            return False
+
+        def release():
+            sent = _send_left_button(up=True)
+            if sent:
+                # F1 也会通过这个回调松开已按下的鼠标，不重复点击重置。
+                on_clicked()
+            return sent
+
+        return self.state.hold_input(_send_left_button, release, 0.035)
+
     def click_body_part(self, index_1based):
         """
         点击“身体部位”网格点（单行 7 点）。
         index_1based 为 1-based 索引。
         """
         point = self._point_by_1based_index(self.layout.points("body_part_points"), index_1based)
-        return self._click_point(point)
+        return self._click_point(point, experiment_panel=True)
 
     def click_experiment_card(self, index_1based):
         """
@@ -485,7 +508,7 @@ class GameActions:
         index_1based 为 1-based 索引。
         """
         point = self._point_by_1based_index(self.layout.points("experiment_points"), index_1based)
-        return self._click_point(point)
+        return self._click_point(point, experiment_panel=True)
 
     def estimate_selected_body_part_index_1based(self, min_spread=10.0):
         """
@@ -516,40 +539,25 @@ class GameActions:
             return None
         return detect_selected_body_part_by_darkest_hex(screen, centers, r, min_spread=float(min_spread))
 
+    def has_experiment_panel(self):
+        try:
+            return self.vision_service.match(EXPERIMENT_RESET_TEMPLATE) is not None
+        except FileNotFoundError:
+            return False
+
     def has_experiment_selected_flag(self):
-        """
-        检测「实验选定标志」模板是否出现（遗留项，实验切换/bootstrap 已改用语义见 has_body_part_switch_visible）。
-        """
-        return self.vision_service.match("experiment_selected_flag") is not None
+        try:
+            return self.vision_service.match("experiment_selected_flag") is not None
+        except FileNotFoundError:
+            return False
 
     def wait_experiment_selected_flag(self, timeout_sec=0.5, poll_interval_sec=0.06):
-        """遗留：轮询实验选定标志是否出现。新流程请用 wait_until_body_part_switch_hidden。"""
+        """选卡应看到连续两帧部署提示；面板不再可见本身不足以确认。"""
         deadline = monotonic() + max(0.0, float(timeout_sec))
+        hits = 0
         while monotonic() < deadline:
-            if self.has_experiment_selected_flag():
-                return True
-            self.state.wait_input(max(0.01, float(poll_interval_sec)))
-        return False
-
-    def has_body_part_switch_visible(self):
-        """
-        身体部位条是否仍可见（依赖「身体部位」标定矩形内的模板匹配）。
-        实验面板打开时通常为可见；选定实验并关闭/收起该条后视为不可见。
-        无模板文件时返回 True，避免误判为「已消失」导致假阳性（最终会超时由上层处理）。
-        """
-        try:
-            return self.vision_service.match("body_part_switch") is not None
-        except FileNotFoundError:
-            return True
-
-    def wait_until_body_part_switch_hidden(self, timeout_sec=3.5, poll_interval_sec=0.06):
-        """
-        在给定超时内轮询，直至身体部位条不再匹配到模板（视为实验已选定/界面已切换）。
-        返回 True 表示在超时前已消失；False 表示超时仍未消失。
-        """
-        deadline = monotonic() + max(0.0, float(timeout_sec))
-        while monotonic() < deadline:
-            if not self.has_body_part_switch_visible():
+            hits = hits + 1 if self.has_experiment_selected_flag() else 0
+            if hits >= 2:
                 return True
             self.state.wait_input(max(0.01, float(poll_interval_sec)))
         return False
@@ -810,6 +818,8 @@ class GameActions:
         log(C.DP001, ws=ws, mode="start_recover")
         self._move_cursor_to_game_center()
         self.state.wait_input(0.05)
+        if not self.has_experiment_selected_flag():
+            return bool(self.ready_to_start()), False
         self._left_click()
         deadline = monotonic() + ws
         start_seen = False
@@ -1216,9 +1226,13 @@ class GameActions:
         女进度条存在检查由上层（automation.py）负责。
         """
         ws = max(1.0, float(wait_start_sec))
+        if not self.has_experiment_selected_flag():
+            return False
         log(C.DP001, ws=ws, mode="start_only")
         self._move_cursor_to_game_center()
         self.state.wait_input(0.05)
+        if not self.has_experiment_selected_flag():
+            return False
         self._left_click()
         if self.wait_start_button(timeout_sec=ws):
             log(C.DP002, mode="start_only")

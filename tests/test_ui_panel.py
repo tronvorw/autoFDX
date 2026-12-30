@@ -41,7 +41,7 @@ class PanelTests(unittest.TestCase):
         self.assertTrue(page.scrollbar.winfo_ismapped())
         self.assertLess(page.canvas.yview()[1], 1)
         self.assertTrue(page.items["bar_female"].instate(["disabled"]))
-        self.assertIn("1 / 24", page._progress_text.cget("text"))
+        self.assertIn(f"1 / {len(CALIBRATION_ITEMS)}", page._progress_text.cget("text"))
         page._filter_pending.invoke()
         root.update_idletasks()
         self.assertFalse(page.items["start"].winfo_ismapped())
@@ -121,10 +121,11 @@ class PanelTests(unittest.TestCase):
 
             long_status = "测试长状态不会挤占操作区。" * 20
             state.set_status(long_status)
-            view.set_status(True, long_status, "主页")
+            view.set_status(True, long_status, "等待播片")
             self.assertTrue(view.flow_label.cget("text").endswith("…"))
             view.details_button.invoke()
             self.assertIn(long_status, view._detail_text.get())
+            self.assertIn("当前阶段：等待播片", view._detail_text.get())
             view.pause_button.invoke()
             root.update_idletasks()
             self.assertFalse(state.manual_pause)

@@ -6,6 +6,9 @@
     "cum2": true,
     "cum_single": false,
     "finish": true,
+    "experiment_reset_button": true,
+    "game_pause_menu": true,
+    "game_settings": true,
     "experiment_selected_flag": true,
     "recover_stamina_button": true,
     "stamina_insufficient_icon": false,
@@ -29,10 +32,10 @@
   },
   "calibration_rects": {
     "start": [
-      0.22803592346739554,
-      0.8288569643972518,
-      0.258102303787583,
-      0.8625858838226109
+      0.228125,
+      0.828125,
+      0.257421875,
+      0.865
     ],
     "cum2": [
       0.2276454509957048,
@@ -47,22 +50,40 @@
       0.89
     ],
     "finish": [
-      0.22842639593908629,
-      0.8282323547782636,
-      0.2577118313158922,
-      0.8650843222985634
+      0.228125,
+      0.828125,
+      0.257421875,
+      0.865
+    ],
+    "experiment_reset_button": [
+      0.844921875,
+      0.08125,
+      0.865625,
+      0.111875
+    ],
+    "game_pause_menu": [
+      0.31640625,
+      0.75375,
+      0.63203125,
+      0.841875
+    ],
+    "game_settings": [
+      0.508984375,
+      0.830625,
+      0.6875,
+      0.879375
     ],
     "experiment_selected_flag": [
-      0.6809839906286607,
-      0.6539662710805746,
-      0.6934791097227645,
-      0.6758276077451593
+      0.680859375,
+      0.656875,
+      0.693359375,
+      0.67875
     ],
     "recover_stamina_button": [
-      0.1764935572042171,
-      0.7651467832604623,
-      0.18703631393986725,
-      0.783260462211118
+      0.176171875,
+      0.765,
+      0.1875,
+      0.784375
     ],
     "stamina_insufficient_icon": [
       0.82,
@@ -175,10 +196,10 @@
   },
   "template_regions": {
     "start": [
-      0.22803592346739554,
-      0.8288569643972518,
-      0.258102303787583,
-      0.8625858838226109
+      0.228125,
+      0.828125,
+      0.257421875,
+      0.865
     ],
     "cum2": [
       0.2276454509957048,
@@ -193,16 +214,16 @@
       0.7382885696439725
     ],
     "finish": [
-      0.22842639593908629,
-      0.8282323547782636,
-      0.2577118313158922,
-      0.8650843222985634
+      0.228125,
+      0.828125,
+      0.257421875,
+      0.865
     ],
     "recover_stamina_button": [
-      0.1764935572042171,
-      0.7651467832604623,
-      0.18703631393986725,
-      0.783260462211118
+      0.176171875,
+      0.765,
+      0.1875,
+      0.784375
     ],
     "special_action_button": [
       0.19836001561889888,
@@ -217,10 +238,28 @@
       0.7888819487820112
     ],
     "experiment_selected_flag": [
-      0.6809839906286607,
-      0.6539662710805746,
-      0.6934791097227645,
-      0.6758276077451593
+      0.680859375,
+      0.656875,
+      0.693359375,
+      0.67875
+    ],
+    "experiment_reset_button": [
+      0.844921875,
+      0.08125,
+      0.865625,
+      0.111875
+    ],
+    "game_pause_menu": [
+      0.31640625,
+      0.75375,
+      0.63203125,
+      0.841875
+    ],
+    "game_settings": [
+      0.508984375,
+      0.830625,
+      0.6875,
+      0.879375
     ]
   },
   "custom_templates": {
@@ -231,7 +270,10 @@
     "recover_stamina_button": "assets\\templates\\custom_recover_stamina_button.png",
     "special_action_button": "assets\\templates\\custom_special_action_button.png",
     "body_part_switch": "assets\\templates\\custom_body_part_switch.png",
-    "experiment_selected_flag": "assets\\templates\\custom_experiment_selected_flag.png"
+    "experiment_selected_flag": "assets\\templates\\custom_experiment_selected_flag.png",
+    "experiment_reset_button": "assets\\templates\\custom_experiment_reset_button.png",
+    "game_pause_menu": "assets\\templates\\custom_game_pause_menu.png",
+    "game_settings": "assets\\templates\\custom_game_settings.png"
   },
   "like_points": [
     [
@@ -307,6 +349,12 @@
     [
       0.8367825068332683,
       0.7732667083073079
+    ]
+  ],
+  "experiment_reset_points": [
+    [
+      0.8552734375,
+      0.0965625
     ]
   ],
   "body_part_points": [

@@ -3,7 +3,7 @@
 import tkinter as tk
 from tkinter import font, ttk
 
-from .config import APP_VERSION, CALIBRATION_ITEMS
+from .config import APP_VERSION, CALIBRATION_ITEMS, EXPERIMENT_RESET_TEMPLATE
 from .ui_theme import (
     ACCENT, AMBER, BG_APP, BG_CARD, BG_SUBCARD, BORDER, FG_MUTED, FONT,
     button, label,
@@ -15,9 +15,10 @@ CALIBRATION_GROUPS = (
         "bar_female", "bar_male", "scroll_area", "special_action_button",
     )),
     ("实验切换", (
-        "experiment_selected_flag", "recover_stamina_button", "experiment_switch",
+        EXPERIMENT_RESET_TEMPLATE, "experiment_selected_flag", "recover_stamina_button", "experiment_switch",
         "body_part_switch", "pull_new_experiment_scroll",
     )),
+    ("游戏界面", ("game_pause_menu", "game_settings")),
     ("自动补充体力", ("stamina_insufficient_icon", "stamina_supplement_button", "use_gel_confirm")),
     ("点赞", ("like_pool", "like1", "like2", "like3", "like4", "like5", "like6")),
 )
@@ -326,7 +327,7 @@ class ControlPanel:
         if (flow, scene) != (self._flow_text, self._scene_text):
             self._flow_text, self._scene_text = flow, scene
             self._draw_status_lines()
-        detail = f"{'已暂停' if paused else '运行中'}  ／  画面：{scene}\n\n{flow}"
+        detail = f"{'已暂停' if paused else '运行中'}  ／  当前阶段：{scene}\n\n{flow}"
         if self._detail_window is not None and detail != self._detail_text.get():
             self._detail_text.set(detail)
 
@@ -334,7 +335,7 @@ class ControlPanel:
         flow_width = max(1, self.flow_label.winfo_width() - 3)
         scene_width = max(1, self.scene_label.winfo_width() - 3)
         self.flow_label.configure(text=_shorten(self._flow_text, flow_width, self._flow_font))
-        self.scene_label.configure(text=_shorten(f"画面：{self._scene_text}", scene_width, self._scene_font))
+        self.scene_label.configure(text=_shorten(f"阶段：{self._scene_text}", scene_width, self._scene_font))
 
     def _show_details(self):
         if self._detail_window is not None:

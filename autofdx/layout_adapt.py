@@ -31,6 +31,7 @@ PROFILE_KEYS = (
     "custom_templates",
     "like_points",
     "experiment_points",
+    "experiment_reset_points",
     "body_part_points",
     "scroll_region",
     "bar_regions",

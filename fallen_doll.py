@@ -92,7 +92,10 @@ def main():
     worker.start()
     atexit.register(_release_keyboard_hooks_safely)
 
-    launch_floating_window(config_store, state, window_service, replay_scroll=engine.request_scroll_replay)
+    launch_floating_window(
+        config_store, state, window_service, replay_scroll=engine.request_scroll_replay,
+        layout=vision_service.layout,
+    )
 
     # 悬浮窗 on_exit 已置 stop_requested；此处再写一次，防止其它路径关闭窗口时遗漏。
     state.stop_requested = True
